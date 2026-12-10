@@ -26,11 +26,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.atan2
 
 class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener {
 
     private lateinit var hudView: HudCanvasView
     private lateinit var sensorManager: SensorManager
+    private val rotMatrix = FloatArray(9)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,6 +58,10 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
     override fun onResume() {
         super.onResume()
         enableTrueFullscreen()
+        sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        @Suppress("DEPRECATION")
         sensorManager.getDefaultSensor(Sensor.TYPE_ORIENTATION)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
@@ -77,6 +84,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             "TAB_0" -> HudData.setTab(0)
             "TAB_1" -> HudData.setTab(1)
             "TAB_2" -> HudData.setTab(2)
+            "ZERO_LEAN" -> HudData.calibrateUpright()
             "SCAN_DTC" -> Elm327Poller.pendingDtcScan = true
             "CLEAR_DTC" -> Elm327Poller.pendingDtcClear = true
             "RESET_TRIP" -> HudData.resetTrip()
@@ -137,10 +145,22 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         }
     }
 
-    @Deprecated("Deprecated in Java")
     override fun onSensorChanged(event: SensorEvent?) {
-        if (event != null && event.values.isNotEmpty()) {
-            HudData.updateHeading(event.values[0].toInt())
+        if (event == null) return
+        when (event.sensor.type) {
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> {
+                SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
+                val gx = rotMatrix[6]
+                val gy = rotMatrix[7]
+                val rollDeg = Math.toDegrees(atan2(gy.toDouble(), gx.toDouble())).toFloat()
+                HudData.updateRawRoll(rollDeg, gx)
+            }
+            @Suppress("DEPRECATION")
+            Sensor.TYPE_ORIENTATION -> {
+                if (event.values.isNotEmpty()) {
+                    HudData.updateHeading(event.values[0].toInt())
+                }
+            }
         }
     }
 
@@ -209,7 +229,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         for (i in 0 until segments) {
             val left = pad + i * (segW + gap)
             val top = 46f + (if (i > 24) 0f else (24 - i) * 0.45f)
-            val bottom = 98f
+            val bottom = 94f
             paint.color = when {
                 i >= activeSegs -> Color.parseColor("#161E29")
                 i >= 30 -> Color.parseColor("#EF4444")
@@ -220,7 +240,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         }
 
         paint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        paint.textSize = 24f
+        paint.textSize = 23f
         paint.textAlign = Paint.Align.LEFT
         paint.color = when {
             !telemetry.obdConnected -> Color.parseColor("#64748B")
@@ -228,17 +248,62 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
             else -> Color.parseColor("#38BDF8")
         }
         val rpmText = when {
-            !telemetry.obdConnected -> "RPM STANDBY • DEC 15 CABLE"
-            rpm >= 9500 -> "RPM $rpm  •  SHIFT!"
+            !telemetry.obdConnected -> "RPM STANDBY • DEC 15"
+            rpm >= 9500 -> "RPM $rpm • SHIFT!"
             else -> "RPM $rpm"
         }
         canvas.drawText(rpmText, pad, 32f, paint)
 
         paint.textAlign = Paint.Align.RIGHT
         paint.color = Color.parseColor("#94A3B8")
-        canvas.drawText("HDG ${telemetry.headingDeg}° ${cardinal(telemetry.headingDeg)}  •  MAX ${telemetry.maxSpeedKmh} KM/H", w - pad, 32f, paint)
+        canvas.drawText("HDG ${telemetry.headingDeg}° ${cardinal(telemetry.headingDeg)} • MAX ${telemetry.maxSpeedKmh}", w - pad, 32f, paint)
 
-        val centerX = if (telemetry.navTitle.isNotEmpty()) w * 0.33f else w * 0.5f
+        // Lean Angle Widget + Zero Calibrate Button (Upper Left under RPM bar)
+        val lean = telemetry.leanAngleDeg
+        val leanBoxL = pad
+        val leanBoxT = 112f
+        val leanBoxR = 320f
+        val leanBoxB = 228f
+        paint.color = Color.parseColor("#111827")
+        canvas.drawRoundRect(leanBoxL, leanBoxT, leanBoxR, leanBoxB, 14f, 14f, paint)
+
+        val leanStr = when {
+            lean < 0 -> "L ${abs(lean)}°"
+            lean > 0 -> "R ${lean}°"
+            else -> "0°"
+        }
+        val leanCol = when {
+            abs(lean) >= 35 -> Color.parseColor("#EF4444")
+            lean < 0 -> Color.parseColor("#38BDF8")
+            lean > 0 -> Color.parseColor("#F59E0B")
+            else -> Color.WHITE
+        }
+        paint.textAlign = Paint.Align.LEFT
+        paint.textSize = 36f
+        paint.color = leanCol
+        canvas.drawText("LEAN $leanStr", leanBoxL + 16f, leanBoxT + 46f, paint)
+
+        // Visual Lean Bar (-50° to +50°)
+        val barMid = (leanBoxL + leanBoxR) / 2f
+        val trackHalf = 115f
+        paint.color = Color.parseColor("#1E293B")
+        canvas.drawRect(barMid - trackHalf, leanBoxT + 62f, barMid + trackHalf, leanBoxT + 74f, paint)
+        val clampedRatio = (lean / 50f).coerceIn(-1f, 1f)
+        paint.color = leanCol
+        if (clampedRatio < 0f) {
+            canvas.drawRect(barMid + trackHalf * clampedRatio, leanBoxT + 62f, barMid, leanBoxT + 74f, paint)
+        } else if (clampedRatio > 0f) {
+            canvas.drawRect(barMid, leanBoxT + 62f, barMid + trackHalf * clampedRatio, leanBoxT + 74f, paint)
+        }
+
+        paint.textSize = 18f
+        paint.color = Color.parseColor("#94A3B8")
+        canvas.drawText("MAX L ${telemetry.peakLeftDeg}°  |  R ${telemetry.peakRightDeg}°", leanBoxL + 16f, leanBoxB - 14f, paint)
+
+        drawButton(canvas, leanBoxL, leanBoxB + 12f, leanBoxR, leanBoxB + 66f, "ZERO LEAN", Color.parseColor("#1E293B"), Color.parseColor("#38BDF8"), "ZERO_LEAN")
+
+        // Center Speed + Estimated Gear
+        val centerX = if (telemetry.navTitle.isNotEmpty()) w * 0.45f else w * 0.56f
         paint.textAlign = Paint.Align.CENTER
         paint.color = Color.WHITE
         paint.textSize = h * 0.48f
@@ -247,23 +312,25 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         paint.textSize = 26f
         paint.color = Color.parseColor("#38BDF8")
         val gear = estimateVStromGear(telemetry.speedKmh, telemetry.rpm)
-        canvas.drawText("KM/H  •  ${telemetry.speedSource}  •  GEAR $gear", centerX, h * 0.72f, paint)
+        canvas.drawText("KM/H • ${telemetry.speedSource} • GEAR $gear", centerX, h * 0.72f, paint)
 
+        // Google Maps Turn Banner (Right side when active)
         if (telemetry.navTitle.isNotEmpty()) {
             paint.textAlign = Paint.Align.LEFT
-            val cardLeft = w * 0.58f
+            val cardLeft = w * 0.66f
             paint.color = Color.parseColor("#111827")
-            canvas.drawRoundRect(cardLeft, h * 0.24f, w - pad, h * 0.73f, 20f, 20f, paint)
+            canvas.drawRoundRect(cardLeft, 112f, w - pad, h * 0.73f, 20f, 20f, paint)
 
             paint.color = Color.parseColor("#38BDF8")
-            paint.textSize = 42f
-            canvas.drawText(telemetry.navTitle.take(18), cardLeft + 24f, h * 0.42f, paint)
+            paint.textSize = 38f
+            canvas.drawText(telemetry.navTitle.take(16), cardLeft + 20f, h * 0.38f, paint)
 
             paint.color = Color.WHITE
-            paint.textSize = 26f
-            canvas.drawText(telemetry.navSubtext.take(28), cardLeft + 24f, h * 0.57f, paint)
+            paint.textSize = 24f
+            canvas.drawText(telemetry.navSubtext.take(24), cardLeft + 20f, h * 0.54f, paint)
         }
 
+        // Bottom 3 Telemetry Cards
         val cardTop = h * 0.78f
         val cardBottom = h - 14f
         val cardW = (w - pad * 2 - 24f) / 3f
@@ -335,7 +402,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         val avgSpeed = ((telemetry.tripDistanceKm / (elapsedMin / 60.0))).toInt()
         val boxW = (w - pad * 2 - 32f) / 3f
 
-        drawMiniTile(canvas, pad, 72f, pad + boxW, 210f, "TRIP DISTANCE", String.format("%.2f KM", telemetry.tripDistanceKm), Color.WHITE)
+        drawMiniTile(canvas, pad, 72f, pad + boxW, 210f, "TRIP / PEAK LEAN", "${String.format("%.1f", telemetry.tripDistanceKm)}KM • L${telemetry.peakLeftDeg}°/R${telemetry.peakRightDeg}°", Color.WHITE)
         drawMiniTile(canvas, pad + boxW + 16f, 72f, pad + boxW * 2 + 16f, 210f, "TOP / AVG SPEED", "${telemetry.maxSpeedKmh} / $avgSpeed KM/H", Color.parseColor("#38BDF8"))
         drawButton(canvas, pad + (boxW + 16f) * 2, 72f, w - pad, 210f, "RESET TRIP", Color.parseColor("#1E293B"), Color.parseColor("#F59E0B"), "RESET_TRIP")
 
@@ -381,7 +448,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         paint.textSize = 20f
         paint.color = Color.parseColor("#94A3B8")
         canvas.drawText(label, l + 18f, t + 30f, paint)
-        paint.textSize = 32f
+        paint.textSize = 30f
         paint.color = valueColor
         canvas.drawText(value, l + 18f, b - 18f, paint)
     }
@@ -396,7 +463,6 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         hitBoxes.add(RectF(l, t, r, b) to action)
     }
 
-    // Calibrated for Suzuki V-Strom SX 250 stock 6-speed & 13T/40T sprockets
     private fun estimateVStromGear(speedKmh: Int, rpm: Int?): String {
         if (rpm == null || rpm < 1200 || speedKmh < 4) return "N"
         val ratio = rpm.toFloat() / speedKmh.toFloat()

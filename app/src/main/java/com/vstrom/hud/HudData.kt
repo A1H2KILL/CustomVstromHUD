@@ -2,6 +2,7 @@ package com.vstrom.hud
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.abs
 import kotlin.math.max
 
 data class TelemetryState(
@@ -22,6 +23,9 @@ data class TelemetryState(
     val dtcCodes: List<String> = emptyList(),
     val dtcStatus: String = "NO SCAN YET",
     val headingDeg: Int = 0,
+    val leanAngleDeg: Int = 0,     // Negative = Left, Positive = Right
+    val peakLeftDeg: Int = 0,
+    val peakRightDeg: Int = 0,
     val tripDistanceKm: Double = 0.0,
     val tripStartMs: Long = System.currentTimeMillis(),
     val navTitle: String = "",
@@ -32,12 +36,42 @@ object HudData {
     val state = MutableStateFlow(TelemetryState())
     private var lastSpeedUpdateMs: Long = 0L
 
+    @Volatile private var rawRollDeg: Float = 0f
+    @Volatile private var zeroRollDeg: Float = 0f
+    @Volatile private var rawGx: Float = 1f
+    @Volatile private var orientationSign: Float = 1f
+
     fun setTab(index: Int) {
         state.update { it.copy(activeTab = index.coerceIn(0, 2)) }
     }
 
     fun updateHeading(deg: Int) {
         state.update { it.copy(headingDeg = (deg + 360) % 360) }
+    }
+
+    fun updateRawRoll(rollDeg: Float, gx: Float) {
+        rawRollDeg = rollDeg
+        rawGx = gx
+        var diff = (rollDeg - zeroRollDeg) * orientationSign
+        while (diff > 180f) diff -= 360f
+        while (diff < -180f) diff += 360f
+        val clamped = diff.toInt().coerceIn(-65, 65)
+
+        state.update { cur ->
+            val newPeakL = if (clamped < 0) max(cur.peakLeftDeg, abs(clamped)) else cur.peakLeftDeg
+            val newPeakR = if (clamped > 0) max(cur.peakRightDeg, clamped) else cur.peakRightDeg
+            cur.copy(
+                leanAngleDeg = clamped,
+                peakLeftDeg = newPeakL,
+                peakRightDeg = newPeakR
+            )
+        }
+    }
+
+    fun calibrateUpright() {
+        zeroRollDeg = rawRollDeg
+        orientationSign = if (rawGx >= 0f) 1f else -1f
+        state.update { it.copy(leanAngleDeg = 0) }
     }
 
     fun updateGpsSpeed(kmh: Int) {
@@ -99,6 +133,8 @@ object HudData {
             it.copy(
                 tripDistanceKm = 0.0,
                 maxSpeedKmh = 0,
+                peakLeftDeg = 0,
+                peakRightDeg = 0,
                 tripStartMs = System.currentTimeMillis()
             )
         }
