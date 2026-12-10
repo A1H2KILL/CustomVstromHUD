@@ -28,6 +28,8 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 
 class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener {
 
@@ -84,6 +86,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             "TAB_0" -> HudData.setTab(0)
             "TAB_1" -> HudData.setTab(1)
             "TAB_2" -> HudData.setTab(2)
+            "TOGGLE_DEMO" -> HudData.toggleDemoMode()
             "ZERO_LEAN" -> HudData.calibrateUpright()
             "SCAN_DTC" -> Elm327Poller.pendingDtcScan = true
             "CLEAR_DTC" -> Elm327Poller.pendingDtcClear = true
@@ -169,12 +172,29 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
 
 class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : View(context) {
     var telemetry = TelemetryState()
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 28f
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
+    private val ribbonPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.BUTT
+    }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+
     private val hitBoxes = mutableListOf<Pair<RectF, String>>()
+
+    // Smoothed 60fps needle values
+    private var animRpm = 0f
+    private var animSpeed = 0f
+    private var animLean = 0f
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_UP) {
@@ -193,166 +213,476 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         hitBoxes.clear()
         val w = width.toFloat()
         val h = height.toFloat()
-        val tabBarH = 74f
+        val tabBarH = 68f
         val contentH = h - tabBarH
 
-        canvas.drawColor(Color.parseColor("#07090C"))
+        // Resolve live or demo targets
+        val now = System.currentTimeMillis()
+        val targetRpm: Float
+        val targetSpeed: Float
+        val targetLean: Float
+        val rpmActive: Boolean
+
+        if (telemetry.demoMode) {
+            val cycle = (now % 6000L) / 6000f
+            val wave = sin(cycle * Math.PI * 2.0).toFloat() * 0.5f + 0.5f
+            targetRpm = 1400f + wave * 9000f
+            targetSpeed = 18f + wave * 134f
+            targetLean = sin((now % 8000L) / 8000.0 * Math.PI * 2.0).toFloat() * 34f
+            rpmActive = true
+        } else {
+            targetRpm = (telemetry.rpm ?: 0).toFloat()
+            targetSpeed = telemetry.speedKmh.toFloat()
+            targetLean = telemetry.leanAngleDeg.toFloat()
+            rpmActive = telemetry.obdConnected
+        }
+
+        // Smooth 60fps glide interpolation
+        animRpm += (targetRpm - animRpm) * 0.22f
+        animSpeed += (targetSpeed - animSpeed) * 0.22f
+        animLean += (targetLean - animLean) * 0.25f
+
+        // Deep OLED-style carbon background
+        canvas.drawColor(Color.parseColor("#05070A"))
+
+        // Subtle telemetry grid lines in background
+        borderPaint.strokeWidth = 1f
+        borderPaint.color = Color.parseColor("#0D131C")
+        val step = 90f
+        var gx = step
+        while (gx < w) {
+            canvas.drawLine(gx, 0f, gx, contentH, borderPaint)
+            gx += step
+        }
 
         when (telemetry.activeTab) {
-            0 -> drawHudTab(canvas, w, contentH)
+            0 -> drawGraphicalHudTab(canvas, w, contentH, animRpm, animSpeed, animLean, rpmActive)
             1 -> drawObdTab(canvas, w, contentH)
             2 -> drawTripLauncherTab(canvas, w, contentH)
         }
 
         drawBottomTabBar(canvas, w, h, tabBarH)
 
-        // Pulsing Red Shift Flash when RPM >= 9,500
-        val rpm = telemetry.rpm ?: 0
-        if (telemetry.obdConnected && rpm >= 9500) {
-            val flashOn = (System.currentTimeMillis() / 120L) % 2L == 0L
+        // Pulsing Red Shift Strobe when RPM >= 9,500
+        if (rpmActive && animRpm >= 9500f) {
+            val flashOn = (now / 110L) % 2L == 0L
             if (flashOn) {
-                strokePaint.color = Color.parseColor("#EF4444")
-                canvas.drawRect(14f, 14f, w - 14f, h - 14f, strokePaint)
+                borderPaint.strokeWidth = 24f
+                borderPaint.color = Color.parseColor("#EF4444")
+                canvas.drawRect(12f, 12f, w - 12f, h - 12f, borderPaint)
             }
-            postInvalidateDelayed(120L)
+        }
+
+        // Keep animating if demo mode or needle is still gliding
+        val stillMoving = abs(targetRpm - animRpm) > 8f || abs(targetSpeed - animSpeed) > 0.3f || abs(targetLean - animLean) > 0.2f
+        if (telemetry.demoMode || stillMoving || (rpmActive && animRpm >= 9500f)) {
+            postInvalidateOnAnimation()
         }
     }
 
-    private fun drawHudTab(canvas: Canvas, w: Float, h: Float) {
-        val segments = 36
-        val pad = 36f
-        val gap = 6f
-        val segW = (w - pad * 2 - gap * (segments - 1)) / segments
-        val rpm = telemetry.rpm ?: 0
-        val activeSegs = if (telemetry.obdConnected) ((rpm / 11000f) * segments).toInt().coerceIn(0, segments) else 0
+    private fun drawGraphicalHudTab(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        curRpm: Float,
+        curSpeed: Float,
+        curLean: Float,
+        rpmActive: Boolean
+    ) {
+        val margin = 28f
+        val cornerRadius = 115f
+        val ribbonWidth = 34f
+        val bottomY = h - 132f
+        val topY = margin
+        val midGap = 24f
+        val centerJoinX = w * 0.5f
 
-        for (i in 0 until segments) {
-            val left = pad + i * (segW + gap)
-            val top = 46f + (if (i > 24) 0f else (24 - i) * 0.45f)
-            val bottom = 94f
-            paint.color = when {
-                i >= activeSegs -> Color.parseColor("#161E29")
-                i >= 30 -> Color.parseColor("#EF4444")
-                i >= 24 -> Color.parseColor("#F59E0B")
+        // =========================================================================
+        // 1. LEFT-TO-TOP CORNER SWEEPING TACHOMETER RIBBON (0 to 11,000 RPM)
+        // =========================================================================
+        val rpmPath = Path().apply {
+            moveTo(margin, bottomY)
+            lineTo(margin, topY + cornerRadius)
+            arcTo(RectF(margin, topY, margin + cornerRadius * 2f, topY + cornerRadius * 2f), 180f, 90f, false)
+            lineTo(centerJoinX - midGap, topY)
+        }
+
+        // Background track
+        ribbonPaint.strokeWidth = ribbonWidth
+        ribbonPaint.color = Color.parseColor("#111824")
+        canvas.drawPath(rpmPath, ribbonPaint)
+
+        // Inner pinstripe frame
+        borderPaint.strokeWidth = 2f
+        borderPaint.color = Color.parseColor("#1E293B")
+        canvas.drawPath(rpmPath, borderPaint)
+
+        val rpmMeasure = PathMeasure(rpmPath, false)
+        val rpmTotalLen = rpmMeasure.length
+
+        // Draw RPM tick marks along the corner path (0k to 11k)
+        val pos = FloatArray(2)
+        val tan = FloatArray(2)
+        textPaint.textSize = 19f
+        textPaint.textAlign = Paint.Align.CENTER
+        for (k in 0..11) {
+            val frac = k / 11f
+            rpmMeasure.getPosTan(rpmTotalLen * frac, pos, tan)
+            // Normal pointing inward toward screen center
+            val nx = -tan[1]
+            val ny = tan[0]
+            borderPaint.strokeWidth = if (k % 2 == 0) 3.5f else 2f
+            borderPaint.color = when {
+                k >= 10 -> Color.parseColor("#EF4444")
+                k >= 8 -> Color.parseColor("#F59E0B")
+                else -> Color.parseColor("#475569")
+            }
+            canvas.drawLine(
+                pos[0] + nx * (ribbonWidth * 0.5f),
+                pos[1] + ny * (ribbonWidth * 0.5f),
+                pos[0] + nx * (ribbonWidth * 0.5f + 12f),
+                pos[1] + ny * (ribbonWidth * 0.5f + 12f),
+                borderPaint
+            )
+            if (k % 2 == 0 || k == 11) {
+                textPaint.color = if (k >= 10) Color.parseColor("#EF4444") else Color.parseColor("#94A3B8")
+                canvas.drawText(
+                    "$k",
+                    pos[0] + nx * (ribbonWidth * 0.5f + 28f),
+                    pos[1] + ny * (ribbonWidth * 0.5f + 28f) + 7f,
+                    textPaint
+                )
+            }
+        }
+
+        // Active sweeping RPM fill
+        val rpmRatio = if (rpmActive) (curRpm / 11000f).coerceIn(0f, 1f) else 0f
+        if (rpmRatio > 0.005f) {
+            val activeRpmPath = Path()
+            rpmMeasure.getSegment(0f, rpmTotalLen * rpmRatio, activeRpmPath, true)
+            val rpmColor = when {
+                curRpm >= 9500f -> Color.parseColor("#EF4444")
+                curRpm >= 8000f -> Color.parseColor("#F59E0B")
                 else -> Color.parseColor("#38BDF8")
             }
-            canvas.drawRoundRect(left, top, left + segW, bottom, 4f, 4f, paint)
+            // Soft outer glow
+            glowPaint.strokeWidth = ribbonWidth + 12f
+            glowPaint.color = Color.argb(65, Color.red(rpmColor), Color.green(rpmColor), Color.blue(rpmColor))
+            canvas.drawPath(activeRpmPath, glowPaint)
+
+            // Crisp core bar
+            ribbonPaint.strokeWidth = ribbonWidth
+            ribbonPaint.color = rpmColor
+            canvas.drawPath(activeRpmPath, ribbonPaint)
+
+            // Bright leading tip marker
+            rpmMeasure.getPosTan(rpmTotalLen * rpmRatio, pos, tan)
+            val nx = -tan[1]
+            val ny = tan[0]
+            glowPaint.strokeWidth = 6f
+            glowPaint.color = Color.WHITE
+            canvas.drawLine(
+                pos[0] - nx * (ribbonWidth * 0.5f),
+                pos[1] - ny * (ribbonWidth * 0.5f),
+                pos[0] + nx * (ribbonWidth * 0.5f),
+                pos[1] + ny * (ribbonWidth * 0.5f),
+                glowPaint
+            )
         }
 
-        paint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        paint.textSize = 23f
-        paint.textAlign = Paint.Align.LEFT
-        paint.color = when {
-            !telemetry.obdConnected -> Color.parseColor("#64748B")
-            rpm >= 9500 -> Color.parseColor("#EF4444")
+        // =========================================================================
+        // 2. RIGHT-TO-TOP CORNER SWEEPING SPEEDOMETER RIBBON (0 to 160 KM/H)
+        // =========================================================================
+        val speedPath = Path().apply {
+            moveTo(w - margin, bottomY)
+            lineTo(w - margin, topY + cornerRadius)
+            arcTo(RectF(w - margin - cornerRadius * 2f, topY, w - margin, topY + cornerRadius * 2f), 0f, -90f, false)
+            lineTo(centerJoinX + midGap, topY)
+        }
+
+        ribbonPaint.strokeWidth = ribbonWidth
+        ribbonPaint.color = Color.parseColor("#111824")
+        canvas.drawPath(speedPath, ribbonPaint)
+
+        borderPaint.strokeWidth = 2f
+        borderPaint.color = Color.parseColor("#1E293B")
+        canvas.drawPath(speedPath, borderPaint)
+
+        val spdMeasure = PathMeasure(speedPath, false)
+        val spdTotalLen = spdMeasure.length
+
+        // Speed tick marks (0, 20, 40, 60, 80, 100, 120, 140, 160)
+        for (s in 0..160 step 20) {
+            val frac = s / 160f
+            spdMeasure.getPosTan(spdTotalLen * frac, pos, tan)
+            // Counter-clockwise path: inward normal is (tan[1], -tan[0])
+            val nx = tan[1]
+            val ny = -tan[0]
+            borderPaint.strokeWidth = if (s % 40 == 0) 3.5f else 2f
+            borderPaint.color = if (s >= 120) Color.parseColor("#F59E0B") else Color.parseColor("#475569")
+            canvas.drawLine(
+                pos[0] + nx * (ribbonWidth * 0.5f),
+                pos[1] + ny * (ribbonWidth * 0.5f),
+                pos[0] + nx * (ribbonWidth * 0.5f + 12f),
+                pos[1] + ny * (ribbonWidth * 0.5f + 12f),
+                borderPaint
+            )
+            if (s % 40 == 0) {
+                textPaint.color = Color.parseColor("#94A3B8")
+                canvas.drawText(
+                    "$s",
+                    pos[0] + nx * (ribbonWidth * 0.5f + 30f),
+                    pos[1] + ny * (ribbonWidth * 0.5f + 30f) + 7f,
+                    textPaint
+                )
+            }
+        }
+
+        val spdRatio = (curSpeed / 160f).coerceIn(0f, 1f)
+        if (spdRatio > 0.005f) {
+            val activeSpdPath = Path()
+            spdMeasure.getSegment(0f, spdTotalLen * spdRatio, activeSpdPath, true)
+            val spdColor = when {
+                curSpeed >= 125f -> Color.parseColor("#F59E0B")
+                curSpeed >= 85f -> Color.parseColor("#22C55E")
+                else -> Color.parseColor("#10B981")
+            }
+            glowPaint.strokeWidth = ribbonWidth + 12f
+            glowPaint.color = Color.argb(65, Color.red(spdColor), Color.green(spdColor), Color.blue(spdColor))
+            canvas.drawPath(activeSpdPath, glowPaint)
+
+            ribbonPaint.strokeWidth = ribbonWidth
+            ribbonPaint.color = spdColor
+            canvas.drawPath(activeSpdPath, ribbonPaint)
+
+            spdMeasure.getPosTan(spdTotalLen * spdRatio, pos, tan)
+            val nx = tan[1]
+            val ny = -tan[0]
+            glowPaint.strokeWidth = 6f
+            glowPaint.color = Color.WHITE
+            canvas.drawLine(
+                pos[0] - nx * (ribbonWidth * 0.5f),
+                pos[1] - ny * (ribbonWidth * 0.5f),
+                pos[0] + nx * (ribbonWidth * 0.5f),
+                pos[1] + ny * (ribbonWidth * 0.5f),
+                glowPaint
+            )
+        }
+
+        // =========================================================================
+        // 3. INNER COCKPIT READOUTS (INSIDE THE CORNER RIBBONS)
+        // =========================================================================
+        val innerLeft = margin + ribbonWidth + 46f
+        val innerRight = w - margin - ribbonWidth - 46f
+        val innerTop = topY + ribbonWidth + 44f
+
+        // Top Sub-Header inside frame: RPM Readout (Left) + Demo Toggle (Center) + Compass/Max (Right)
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 23f
+        textPaint.color = when {
+            !rpmActive -> Color.parseColor("#64748B")
+            curRpm >= 9500f -> Color.parseColor("#EF4444")
             else -> Color.parseColor("#38BDF8")
         }
-        val rpmText = when {
-            !telemetry.obdConnected -> "RPM STANDBY • DEC 15"
-            rpm >= 9500 -> "RPM $rpm • SHIFT!"
-            else -> "RPM $rpm"
+        val rpmReadout = when {
+            !rpmActive -> "RPM STANDBY (DEC 15)"
+            curRpm >= 9500f -> "${curRpm.toInt()} RPM • SHIFT!"
+            else -> "${curRpm.toInt()} RPM"
         }
-        canvas.drawText(rpmText, pad, 32f, paint)
+        canvas.drawText(rpmReadout, innerLeft, innerTop + 20f, textPaint)
 
-        paint.textAlign = Paint.Align.RIGHT
-        paint.color = Color.parseColor("#94A3B8")
-        canvas.drawText("HDG ${telemetry.headingDeg}° ${cardinal(telemetry.headingDeg)} • MAX ${telemetry.maxSpeedKmh}", w - pad, 32f, paint)
+        // Small Demo Toggle Pill at top center so user can preview corner bars on desk
+        val demoLabel = if (telemetry.demoMode) "DEMO: ON" else "DEMO SWEEP"
+        val demoBg = if (telemetry.demoMode) Color.parseColor("#0EA5E9") else Color.parseColor("#111827")
+        val demoFg = if (telemetry.demoMode) Color.BLACK else Color.parseColor("#94A3B8")
+        drawButton(canvas, centerJoinX - 95f, innerTop - 8f, centerJoinX + 95f, innerTop + 34f, demoLabel, demoBg, demoFg, "TOGGLE_DEMO")
 
-        // Lean Angle Widget + Zero Calibrate Button (Upper Left under RPM bar)
-        val lean = telemetry.leanAngleDeg
-        val leanBoxL = pad
-        val leanBoxT = 112f
-        val leanBoxR = 320f
-        val leanBoxB = 228f
-        paint.color = Color.parseColor("#111827")
-        canvas.drawRoundRect(leanBoxL, leanBoxT, leanBoxR, leanBoxB, 14f, 14f, paint)
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.textSize = 22f
+        textPaint.color = Color.parseColor("#94A3B8")
+        canvas.drawText("HDG ${telemetry.headingDeg}° ${cardinal(telemetry.headingDeg)} • MAX ${telemetry.maxSpeedKmh}", innerRight, innerTop + 20f, textPaint)
 
-        val leanStr = when {
-            lean < 0 -> "L ${abs(lean)}°"
-            lean > 0 -> "R ${lean}°"
+        // =========================================================================
+        // 4. LEFT WIDGET: GRAPHICAL LEAN HORIZON DIAL + ZERO BUTTON
+        // =========================================================================
+        val dialCx = innerLeft + 115f
+        val dialCy = h * 0.44f
+        val dialR = 92f
+
+        fillPaint.color = Color.parseColor("#0B1018")
+        canvas.drawCircle(dialCx, dialCy, dialR, fillPaint)
+        borderPaint.strokeWidth = 2.5f
+        borderPaint.color = Color.parseColor("#1E293B")
+        canvas.drawCircle(dialCx, dialCy, dialR, borderPaint)
+
+        // Top banking arc (-45° to +45°)
+        val arcRect = RectF(dialCx - dialR + 10f, dialCy - dialR + 10f, dialCx + dialR - 10f, dialCy + dialR - 10f)
+        borderPaint.strokeWidth = 6f
+        borderPaint.color = Color.parseColor("#1E293B")
+        canvas.drawArc(arcRect, 215f, 110f, false, borderPaint)
+
+        // Tilting horizon bar inside dial
+        val rad = Math.toRadians(curLean.toDouble())
+        val lineLen = dialR - 22f
+        val dx = (cos(rad) * lineLen).toFloat()
+        val dy = (sin(rad) * lineLen).toFloat()
+        val leanInt = curLean.toInt()
+        val leanColor = when {
+            abs(leanInt) >= 35 -> Color.parseColor("#EF4444")
+            leanInt < 0 -> Color.parseColor("#38BDF8")
+            leanInt > 0 -> Color.parseColor("#F59E0B")
+            else -> Color.parseColor("#22C55E")
+        }
+        glowPaint.strokeWidth = 6f
+        glowPaint.color = leanColor
+        canvas.drawLine(dialCx - dx, dialCy - dy, dialCx + dx, dialCy + dy, glowPaint)
+
+        // Lean degree text & peak readout
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = 30f
+        textPaint.color = Color.WHITE
+        val leanTxt = when {
+            leanInt < 0 -> "L ${abs(leanInt)}°"
+            leanInt > 0 -> "R ${leanInt}°"
             else -> "0°"
         }
-        val leanCol = when {
-            abs(lean) >= 35 -> Color.parseColor("#EF4444")
-            lean < 0 -> Color.parseColor("#38BDF8")
-            lean > 0 -> Color.parseColor("#F59E0B")
-            else -> Color.WHITE
-        }
-        paint.textAlign = Paint.Align.LEFT
-        paint.textSize = 36f
-        paint.color = leanCol
-        canvas.drawText("LEAN $leanStr", leanBoxL + 16f, leanBoxT + 46f, paint)
+        canvas.drawText(leanTxt, dialCx, dialCy - 16f, textPaint)
 
-        // Visual Lean Bar (-50° to +50°)
-        val barMid = (leanBoxL + leanBoxR) / 2f
-        val trackHalf = 115f
-        paint.color = Color.parseColor("#1E293B")
-        canvas.drawRect(barMid - trackHalf, leanBoxT + 62f, barMid + trackHalf, leanBoxT + 74f, paint)
-        val clampedRatio = (lean / 50f).coerceIn(-1f, 1f)
-        paint.color = leanCol
-        if (clampedRatio < 0f) {
-            canvas.drawRect(barMid + trackHalf * clampedRatio, leanBoxT + 62f, barMid, leanBoxT + 74f, paint)
-        } else if (clampedRatio > 0f) {
-            canvas.drawRect(barMid, leanBoxT + 62f, barMid + trackHalf * clampedRatio, leanBoxT + 74f, paint)
-        }
+        textPaint.textSize = 16f
+        textPaint.color = Color.parseColor("#94A3B8")
+        canvas.drawText("MAX L${telemetry.peakLeftDeg}° / R${telemetry.peakRightDeg}°", dialCx, dialCy + 42f, textPaint)
 
-        paint.textSize = 18f
-        paint.color = Color.parseColor("#94A3B8")
-        canvas.drawText("MAX L ${telemetry.peakLeftDeg}°  |  R ${telemetry.peakRightDeg}°", leanBoxL + 16f, leanBoxB - 14f, paint)
+        drawButton(canvas, innerLeft + 15f, dialCy + dialR + 12f, innerLeft + 215f, dialCy + dialR + 58f, "ZERO LEAN", Color.parseColor("#111827"), Color.parseColor("#38BDF8"), "ZERO_LEAN")
 
-        drawButton(canvas, leanBoxL, leanBoxB + 12f, leanBoxR, leanBoxB + 66f, "ZERO LEAN", Color.parseColor("#1E293B"), Color.parseColor("#38BDF8"), "ZERO_LEAN")
+        // =========================================================================
+        // 5. CENTERPIECE: DIGITAL SPEED + GEAR BADGE
+        // =========================================================================
+        val speedCx = if (telemetry.navTitle.isNotEmpty()) w * 0.47f else w * 0.54f
+        val speedCy = h * 0.50f
 
-        // Center Speed + Estimated Gear
-        val centerX = if (telemetry.navTitle.isNotEmpty()) w * 0.45f else w * 0.56f
-        paint.textAlign = Paint.Align.CENTER
-        paint.color = Color.WHITE
-        paint.textSize = h * 0.48f
-        canvas.drawText(telemetry.speedKmh.toString(), centerX, h * 0.63f, paint)
+        // Chamfered OEM center cluster frame
+        val frameW = 330f
+        val frameH = 250f
+        val frameRect = RectF(speedCx - frameW / 2f, speedCy - frameH * 0.62f, speedCx + frameW / 2f, speedCy + frameH * 0.42f)
+        fillPaint.color = Color.parseColor("#0A0F17")
+        canvas.drawRoundRect(frameRect, 24f, 24f, fillPaint)
+        borderPaint.strokeWidth = 2f
+        borderPaint.color = Color.parseColor("#1E293B")
+        canvas.drawRoundRect(frameRect, 24f, 24f, borderPaint)
 
-        paint.textSize = 26f
-        paint.color = Color.parseColor("#38BDF8")
-        val gear = estimateVStromGear(telemetry.speedKmh, telemetry.rpm)
-        canvas.drawText("KM/H • ${telemetry.speedSource} • GEAR $gear", centerX, h * 0.72f, paint)
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = Color.WHITE
+        textPaint.textSize = h * 0.36f
+        canvas.drawText(curSpeed.toInt().toString(), speedCx, speedCy + 34f, textPaint)
 
-        // Google Maps Turn Banner (Right side when active)
+        // Gear Badge + Speed Source Pill at bottom of center frame
+        val gear = estimateVStromGear(curSpeed.toInt(), if (rpmActive) curRpm.toInt() else null)
+        textPaint.textSize = 23f
+        textPaint.color = Color.parseColor("#38BDF8")
+        canvas.drawText("KM/H • ${if (telemetry.demoMode) "DEMO" else telemetry.speedSource} • GEAR $gear", speedCx, frameRect.bottom - 18f, textPaint)
+
+        // =========================================================================
+        // 6. RIGHT WIDGET: GOOGLE MAPS TURN CARD (WHEN NAVIGATION ACTIVE)
+        // =========================================================================
         if (telemetry.navTitle.isNotEmpty()) {
-            paint.textAlign = Paint.Align.LEFT
-            val cardLeft = w * 0.66f
-            paint.color = Color.parseColor("#111827")
-            canvas.drawRoundRect(cardLeft, 112f, w - pad, h * 0.73f, 20f, 20f, paint)
+            val navL = w * 0.65f
+            val navR = innerRight
+            val navT = innerTop + 56f
+            val navB = bottomY - 12f
+            fillPaint.color = Color.parseColor("#0D1520")
+            canvas.drawRoundRect(navL, navT, navR, navB, 18f, 18f, fillPaint)
+            borderPaint.strokeWidth = 2f
+            borderPaint.color = Color.parseColor("#38BDF8")
+            canvas.drawRoundRect(navL, navT, navR, navB, 18f, 18f, borderPaint)
 
-            paint.color = Color.parseColor("#38BDF8")
-            paint.textSize = 38f
-            canvas.drawText(telemetry.navTitle.take(16), cardLeft + 20f, h * 0.38f, paint)
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.color = Color.parseColor("#38BDF8")
+            textPaint.textSize = 34f
+            canvas.drawText(telemetry.navTitle.take(15), navL + 18f, navT + 56f, textPaint)
 
-            paint.color = Color.WHITE
-            paint.textSize = 24f
-            canvas.drawText(telemetry.navSubtext.take(24), cardLeft + 20f, h * 0.54f, paint)
+            textPaint.color = Color.WHITE
+            textPaint.textSize = 22f
+            canvas.drawText(telemetry.navSubtext.take(22), navL + 18f, navT + 104f, textPaint)
         }
 
-        // Bottom 3 Telemetry Cards
-        val cardTop = h * 0.78f
-        val cardBottom = h - 14f
-        val cardW = (w - pad * 2 - 24f) / 3f
+        // =========================================================================
+        // 7. BOTTOM INTEGRATED GRAPHICAL GAUGE TILES (TEMP, BATTERY, TRIP)
+        // =========================================================================
+        val tileTop = bottomY + 14f
+        val tileBot = h - 12f
+        val tileW = (w - margin * 2 - 24f) / 3f
 
-        val tempVal = telemetry.engineTempC?.let { "$it°C" } ?: "ZUKI BG"
-        val tempCol = if ((telemetry.engineTempC ?: 0) >= 115) Color.parseColor("#EF4444") else Color.parseColor("#22C55E")
-        drawMiniTile(canvas, pad, cardTop, pad + cardW, cardBottom, "ENGINE TEMP", tempVal, tempCol)
+        val tempVal = telemetry.engineTempC ?: if (telemetry.demoMode) 94 else null
+        val tempCol = when {
+            tempVal == null -> Color.parseColor("#22C55E")
+            tempVal >= 115 -> Color.parseColor("#EF4444")
+            tempVal >= 102 -> Color.parseColor("#F59E0B")
+            else -> Color.parseColor("#22C55E")
+        }
+        val tempRatio = tempVal?.let { ((it - 40f) / 90f).coerceIn(0.08f, 1f) } ?: 0.35f
+        drawGraphicalBarTile(
+            canvas, margin, tileTop, margin + tileW, tileBot,
+            "ENGINE TEMP", tempVal?.let { "$it°C" } ?: "ZUKI BG", tempCol, tempRatio
+        )
 
-        val voltVal = telemetry.batteryVolts?.let { String.format("%.1f V", it) } ?: "14.1V EST"
-        drawMiniTile(canvas, pad + cardW + 12f, cardTop, pad + cardW * 2 + 12f, cardBottom, "BATTERY", voltVal, Color.parseColor("#38BDF8"))
+        val voltVal = telemetry.batteryVolts ?: if (telemetry.demoMode) 14.2 else null
+        val voltRatio = voltVal?.let { ((it.toFloat() - 11.5f) / 3.5f).coerceIn(0.1f, 1f) } ?: 0.72f
+        drawGraphicalBarTile(
+            canvas, margin + tileW + 12f, tileTop, margin + tileW * 2 + 12f, tileBot,
+            "BATTERY", voltVal?.let { String.format("%.1f V", it) } ?: "14.1V EST", Color.parseColor("#38BDF8"), voltRatio
+        )
 
-        val tripVal = String.format("%.1f KM", telemetry.tripDistanceKm)
-        drawMiniTile(canvas, pad + (cardW + 12f) * 2, cardTop, w - pad, cardBottom, "TRIP DIST", tripVal, Color.WHITE)
+        val tripRatio = ((telemetry.tripDistanceKm.toFloat() % 100f) / 100f).coerceIn(0.05f, 1f)
+        drawGraphicalBarTile(
+            canvas, margin + (tileW + 12f) * 2, tileTop, w - margin, tileBot,
+            "TRIP DIST", String.format("%.1f KM", telemetry.tripDistanceKm), Color.WHITE, tripRatio
+        )
+    }
+
+    private fun drawGraphicalBarTile(
+        canvas: Canvas,
+        l: Float,
+        t: Float,
+        r: Float,
+        b: Float,
+        label: String,
+        value: String,
+        accentColor: Int,
+        fillRatio: Float
+    ) {
+        fillPaint.color = Color.parseColor("#0B1018")
+        canvas.drawRoundRect(l, t, r, b, 14f, 14f, fillPaint)
+        borderPaint.strokeWidth = 1.5f
+        borderPaint.color = Color.parseColor("#1E293B")
+        canvas.drawRoundRect(l, t, r, b, 14f, 14f, borderPaint)
+
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 18f
+        textPaint.color = Color.parseColor("#94A3B8")
+        canvas.drawText(label, l + 16f, t + 26f, textPaint)
+
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.textSize = 26f
+        textPaint.color = accentColor
+        canvas.drawText(value, r - 16f, t + 30f, textPaint)
+
+        // Integrated progress bar along bottom of tile
+        val barL = l + 16f
+        val barR = r - 16f
+        val barT = b - 22f
+        val barB = b - 12f
+        fillPaint.color = Color.parseColor("#16202E")
+        canvas.drawRoundRect(barL, barT, barR, barB, 5f, 5f, fillPaint)
+        fillPaint.color = accentColor
+        canvas.drawRoundRect(barL, barT, barL + (barR - barL) * fillRatio, barB, 5f, 5f, fillPaint)
     }
 
     private fun drawObdTab(canvas: Canvas, w: Float, h: Float) {
         val pad = 36f
-        paint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        paint.textAlign = Paint.Align.LEFT
-        paint.textSize = 28f
-        paint.color = Color.parseColor("#38BDF8")
-        canvas.drawText("OBD2 LIVE TELEMETRY & SENSOR FUSION", pad, 46f, paint)
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 28f
+        textPaint.color = Color.parseColor("#38BDF8")
+        canvas.drawText("OBD2 LIVE TELEMETRY & SENSOR FUSION", pad, 46f, textPaint)
 
         val cols = 3
         val rows = 2
@@ -374,17 +704,18 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
             val c = idx % cols
             val l = pad + c * (boxW + gap)
             val t = 72f + r * (boxH + gap)
-            drawMiniTile(canvas, l, t, l + boxW, t + boxH, label, value, col)
+            drawGraphicalBarTile(canvas, l, t, l + boxW, t + boxH, label, value, col, 0.5f)
         }
 
         val dtcTop = h - 82f
         val dtcBottom = h - 14f
-        paint.color = Color.parseColor("#111827")
-        canvas.drawRoundRect(pad, dtcTop, w - 380f, dtcBottom, 14f, 14f, paint)
-        paint.color = if (telemetry.dtcCodes.isEmpty()) Color.parseColor("#22C55E") else Color.parseColor("#EF4444")
-        paint.textSize = 24f
+        fillPaint.color = Color.parseColor("#0B1018")
+        canvas.drawRoundRect(pad, dtcTop, w - 380f, dtcBottom, 14f, 14f, fillPaint)
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = if (telemetry.dtcCodes.isEmpty()) Color.parseColor("#22C55E") else Color.parseColor("#EF4444")
+        textPaint.textSize = 24f
         val dtcText = if (telemetry.dtcCodes.isEmpty()) "ECU DTC: ${telemetry.dtcStatus}" else "FAULTS: ${telemetry.dtcCodes.joinToString(", ")}"
-        canvas.drawText(dtcText, pad + 20f, dtcTop + 42f, paint)
+        canvas.drawText(dtcText, pad + 20f, dtcTop + 42f, textPaint)
 
         drawButton(canvas, w - 360f, dtcTop, w - 195f, dtcBottom, "SCAN DTC", Color.parseColor("#1E293B"), Color.WHITE, "SCAN_DTC")
         drawButton(canvas, w - 180f, dtcTop, w - pad, dtcBottom, "CLEAR", Color.parseColor("#7F1D1D"), Color.WHITE, "CLEAR_DTC")
@@ -392,21 +723,20 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
 
     private fun drawTripLauncherTab(canvas: Canvas, w: Float, h: Float) {
         val pad = 36f
-        paint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        paint.textAlign = Paint.Align.LEFT
-        paint.textSize = 28f
-        paint.color = Color.parseColor("#38BDF8")
-        canvas.drawText("RIDE SUMMARY & QUICK APP LAUNCHER", pad, 46f, paint)
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 28f
+        textPaint.color = Color.parseColor("#38BDF8")
+        canvas.drawText("RIDE SUMMARY & QUICK APP LAUNCHER", pad, 46f, textPaint)
 
         val elapsedMin = ((System.currentTimeMillis() - telemetry.tripStartMs) / 60000L).coerceAtLeast(1L)
         val avgSpeed = ((telemetry.tripDistanceKm / (elapsedMin / 60.0))).toInt()
         val boxW = (w - pad * 2 - 32f) / 3f
 
-        drawMiniTile(canvas, pad, 72f, pad + boxW, 210f, "TRIP / PEAK LEAN", "${String.format("%.1f", telemetry.tripDistanceKm)}KM • L${telemetry.peakLeftDeg}°/R${telemetry.peakRightDeg}°", Color.WHITE)
-        drawMiniTile(canvas, pad + boxW + 16f, 72f, pad + boxW * 2 + 16f, 210f, "TOP / AVG SPEED", "${telemetry.maxSpeedKmh} / $avgSpeed KM/H", Color.parseColor("#38BDF8"))
-        drawButton(canvas, pad + (boxW + 16f) * 2, 72f, w - pad, 210f, "RESET TRIP", Color.parseColor("#1E293B"), Color.parseColor("#F59E0B"), "RESET_TRIP")
+        drawGraphicalBarTile(canvas, pad, 72f, pad + boxW, 200f, "TRIP / PEAK LEAN", "${String.format("%.1f", telemetry.tripDistanceKm)}KM • L${telemetry.peakLeftDeg}°/R${telemetry.peakRightDeg}°", Color.WHITE, 0.6f)
+        drawGraphicalBarTile(canvas, pad + boxW + 16f, 72f, pad + boxW * 2 + 16f, 200f, "TOP / AVG SPEED", "${telemetry.maxSpeedKmh} / $avgSpeed KM/H", Color.parseColor("#38BDF8"), 0.5f)
+        drawButton(canvas, pad + (boxW + 16f) * 2, 72f, w - pad, 200f, "RESET TRIP", Color.parseColor("#1E293B"), Color.parseColor("#F59E0B"), "RESET_TRIP")
 
-        val btnTop = 240f
+        val btnTop = 228f
         val btnBottom = h - 20f
         val btnW = (w - pad * 2 - 48f) / 4f
         drawButton(canvas, pad, btnTop, pad + btnW, btnBottom, "ZUKI NAV", Color.parseColor("#0F2942"), Color.parseColor("#38BDF8"), "LAUNCH_ZUKI")
@@ -417,8 +747,8 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
 
     private fun drawBottomTabBar(canvas: Canvas, w: Float, h: Float, tabBarH: Float) {
         val top = h - tabBarH
-        paint.color = Color.parseColor("#0D1219")
-        canvas.drawRect(0f, top, w, h, paint)
+        fillPaint.color = Color.parseColor("#0A0E14")
+        canvas.drawRect(0f, top, w, h, fillPaint)
 
         val tabs = listOf("1. HUD COCKPIT" to "TAB_0", "2. OBD & SENSORS" to "TAB_1", "3. TRIP & APPS" to "TAB_2")
         val tabW = w / 3f
@@ -427,39 +757,29 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
             val r = l + tabW
             val isSelected = telemetry.activeTab == idx
             if (isSelected) {
-                paint.color = Color.parseColor("#172536")
-                canvas.drawRect(l + 8f, top + 6f, r - 8f, h - 6f, paint)
-                paint.color = Color.parseColor("#38BDF8")
-                canvas.drawRect(l + 8f, top + 6f, r - 8f, top + 11f, paint)
+                fillPaint.color = Color.parseColor("#142030")
+                canvas.drawRect(l + 8f, top + 6f, r - 8f, h - 6f, fillPaint)
+                fillPaint.color = Color.parseColor("#38BDF8")
+                canvas.drawRect(l + 8f, top + 6f, r - 8f, top + 11f, fillPaint)
             }
-            paint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            paint.textSize = 24f
-            paint.textAlign = Paint.Align.CENTER
-            paint.color = if (isSelected) Color.WHITE else Color.parseColor("#64748B")
-            canvas.drawText(label, l + tabW / 2f, top + 46f, paint)
+            textPaint.textSize = 23f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = if (isSelected) Color.WHITE else Color.parseColor("#64748B")
+            canvas.drawText(label, l + tabW / 2f, top + 44f, textPaint)
             hitBoxes.add(RectF(l, top, r, h) to action)
         }
     }
 
-    private fun drawMiniTile(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, label: String, value: String, valueColor: Int) {
-        paint.color = Color.parseColor("#111827")
-        canvas.drawRoundRect(l, t, r, b, 14f, 14f, paint)
-        paint.textAlign = Paint.Align.LEFT
-        paint.textSize = 20f
-        paint.color = Color.parseColor("#94A3B8")
-        canvas.drawText(label, l + 18f, t + 30f, paint)
-        paint.textSize = 30f
-        paint.color = valueColor
-        canvas.drawText(value, l + 18f, b - 18f, paint)
-    }
-
     private fun drawButton(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, text: String, bg: Int, fg: Int, action: String) {
-        paint.color = bg
-        canvas.drawRoundRect(l, t, r, b, 14f, 14f, paint)
-        paint.textAlign = Paint.Align.CENTER
-        paint.textSize = 24f
-        paint.color = fg
-        canvas.drawText(text, (l + r) / 2f, (t + b) / 2f + 8f, paint)
+        fillPaint.color = bg
+        canvas.drawRoundRect(l, t, r, b, 12f, 12f, fillPaint)
+        borderPaint.strokeWidth = 1.5f
+        borderPaint.color = Color.parseColor("#263345")
+        canvas.drawRoundRect(l, t, r, b, 12f, 12f, borderPaint)
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = 21f
+        textPaint.color = fg
+        canvas.drawText(text, (l + r) / 2f, (t + b) / 2f + 7f, textPaint)
         hitBoxes.add(RectF(l, t, r, b) to action)
     }
 

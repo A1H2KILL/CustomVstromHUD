@@ -7,6 +7,7 @@ import kotlin.math.max
 
 data class TelemetryState(
     val activeTab: Int = 0, // 0 = HUD, 1 = OBD/SENSORS, 2 = TRIP & APPS
+    val demoMode: Boolean = false,
     val speedKmh: Int = 0,
     val gpsSpeedKmh: Int = 0,
     val obdSpeedKmh: Int? = null,
@@ -43,6 +44,10 @@ object HudData {
 
     fun setTab(index: Int) {
         state.update { it.copy(activeTab = index.coerceIn(0, 2)) }
+    }
+
+    fun toggleDemoMode() {
+        state.update { it.copy(demoMode = !it.demoMode) }
     }
 
     fun updateHeading(deg: Int) {
