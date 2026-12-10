@@ -150,6 +150,10 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
 class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : View(context) {
     var telemetry = TelemetryState()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 28f
+    }
     private val hitBoxes = mutableListOf<Pair<RectF, String>>()
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -181,10 +185,20 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         }
 
         drawBottomTabBar(canvas, w, h, tabBarH)
+
+        // Pulsing Red Shift Flash when RPM >= 9,500
+        val rpm = telemetry.rpm ?: 0
+        if (telemetry.obdConnected && rpm >= 9500) {
+            val flashOn = (System.currentTimeMillis() / 120L) % 2L == 0L
+            if (flashOn) {
+                strokePaint.color = Color.parseColor("#EF4444")
+                canvas.drawRect(14f, 14f, w - 14f, h - 14f, strokePaint)
+            }
+            postInvalidateDelayed(120L)
+        }
     }
 
     private fun drawHudTab(canvas: Canvas, w: Float, h: Float) {
-        // 1. Segmented Tachometer Bar (36 blocks)
         val segments = 36
         val pad = 36f
         val gap = 6f
@@ -208,15 +222,22 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         paint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         paint.textSize = 24f
         paint.textAlign = Paint.Align.LEFT
-        paint.color = if (telemetry.obdConnected) Color.parseColor("#38BDF8") else Color.parseColor("#64748B")
-        val rpmText = if (telemetry.obdConnected) "RPM $rpm" else "RPM STANDBY • DEC 15 CABLE"
+        paint.color = when {
+            !telemetry.obdConnected -> Color.parseColor("#64748B")
+            rpm >= 9500 -> Color.parseColor("#EF4444")
+            else -> Color.parseColor("#38BDF8")
+        }
+        val rpmText = when {
+            !telemetry.obdConnected -> "RPM STANDBY • DEC 15 CABLE"
+            rpm >= 9500 -> "RPM $rpm  •  SHIFT!"
+            else -> "RPM $rpm"
+        }
         canvas.drawText(rpmText, pad, 32f, paint)
 
         paint.textAlign = Paint.Align.RIGHT
         paint.color = Color.parseColor("#94A3B8")
         canvas.drawText("HDG ${telemetry.headingDeg}° ${cardinal(telemetry.headingDeg)}  •  MAX ${telemetry.maxSpeedKmh} KM/H", w - pad, 32f, paint)
 
-        // 2. Center Speed + Estimated Gear
         val centerX = if (telemetry.navTitle.isNotEmpty()) w * 0.33f else w * 0.5f
         paint.textAlign = Paint.Align.CENTER
         paint.color = Color.WHITE
@@ -225,10 +246,9 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
 
         paint.textSize = 26f
         paint.color = Color.parseColor("#38BDF8")
-        val gear = estimateGear(telemetry.speedKmh, telemetry.rpm)
+        val gear = estimateVStromGear(telemetry.speedKmh, telemetry.rpm)
         canvas.drawText("KM/H  •  ${telemetry.speedSource}  •  GEAR $gear", centerX, h * 0.72f, paint)
 
-        // 3. Google Maps Turn Banner (Right side when active)
         if (telemetry.navTitle.isNotEmpty()) {
             paint.textAlign = Paint.Align.LEFT
             val cardLeft = w * 0.58f
@@ -244,7 +264,6 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
             canvas.drawText(telemetry.navSubtext.take(28), cardLeft + 24f, h * 0.57f, paint)
         }
 
-        // 4. Bottom 3 Telemetry Cards
         val cardTop = h * 0.78f
         val cardBottom = h - 14f
         val cardW = (w - pad * 2 - 24f) / 3f
@@ -291,7 +310,6 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
             drawMiniTile(canvas, l, t, l + boxW, t + boxH, label, value, col)
         }
 
-        // Bottom DTC Fault Code Bar
         val dtcTop = h - 82f
         val dtcBottom = h - 14f
         paint.color = Color.parseColor("#111827")
@@ -321,7 +339,6 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         drawMiniTile(canvas, pad + boxW + 16f, 72f, pad + boxW * 2 + 16f, 210f, "TOP / AVG SPEED", "${telemetry.maxSpeedKmh} / $avgSpeed KM/H", Color.parseColor("#38BDF8"))
         drawButton(canvas, pad + (boxW + 16f) * 2, 72f, w - pad, 210f, "RESET TRIP", Color.parseColor("#1E293B"), Color.parseColor("#F59E0B"), "RESET_TRIP")
 
-        // App Launcher Row
         val btnTop = 240f
         val btnBottom = h - 20f
         val btnW = (w - pad * 2 - 48f) / 4f
@@ -379,15 +396,16 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         hitBoxes.add(RectF(l, t, r, b) to action)
     }
 
-    private fun estimateGear(speedKmh: Int, rpm: Int?): String {
+    // Calibrated for Suzuki V-Strom SX 250 stock 6-speed & 13T/40T sprockets
+    private fun estimateVStromGear(speedKmh: Int, rpm: Int?): String {
         if (rpm == null || rpm < 1200 || speedKmh < 4) return "N"
         val ratio = rpm.toFloat() / speedKmh.toFloat()
         return when {
-            ratio > 155f -> "1"
-            ratio > 115f -> "2"
-            ratio > 90f -> "3"
-            ratio > 74f -> "4"
-            ratio > 62f -> "5"
+            ratio > 163f -> "1"
+            ratio > 117f -> "2"
+            ratio > 91f -> "3"
+            ratio > 76f -> "4"
+            ratio > 66f -> "5"
             else -> "6"
         }
     }
