@@ -11,6 +11,8 @@ import java.util.UUID
 object Elm327Poller {
     private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private var job: Job? = null
+    @Volatile var pendingDtcScan = false
+    @Volatile var pendingDtcClear = false
 
     @SuppressLint("MissingPermission")
     fun start(scope: CoroutineScope) {
@@ -41,21 +43,40 @@ object Elm327Poller {
         sendCmd(input, output, "ATZ")
         sendCmd(input, output, "ATE0")
         sendCmd(input, output, "ATSP0")
-        while (currentCoroutineContext().isActive) {
-            val rpmRaw = sendCmd(input, output, "010C")
-            val tempRaw = sendCmd(input, output, "0105")
-            val spdRaw = sendCmd(input, output, "010D")
-            val voltRaw = sendCmd(input, output, "ATRV")
+        var slowTick = 0
+        var lastThrottle: Int? = null
+        var lastLoad: Int? = null
+        var lastIntake: Int? = null
 
-            val rpm = parseRpm(rpmRaw)
-            val temp = parseTemp(tempRaw)
-            val spd = parseSpeed(spdRaw)
-            val volts = voltRaw.replace("V", "", ignoreCase = true).trim().toDoubleOrNull() ?: 0.0
+        while (currentCoroutineContext().isActive) {
+            if (pendingDtcClear) {
+                pendingDtcClear = false
+                sendCmd(input, output, "04")
+                HudData.updateDtc(emptyList(), "DTC CLEARED")
+            }
+            if (pendingDtcScan) {
+                pendingDtcScan = false
+                val dtcRaw = sendCmd(input, output, "03")
+                val codes = parseDtcs(dtcRaw)
+                HudData.updateDtc(codes, if (codes.isEmpty()) "0 FAULTS FOUND" else "${codes.size} FAULT(S)")
+            }
+
+            val rpm = parseTwoByte(sendCmd(input, output, "010C"), "410C")?.div(4)
+            val temp = parseOneByte(sendCmd(input, output, "0105"), "4105")?.minus(40)
+            val spd = parseOneByte(sendCmd(input, output, "010D"), "410D")
+            val volts = sendCmd(input, output, "ATRV").replace("V", "", ignoreCase = true).trim().toDoubleOrNull() ?: 0.0
+
+            if (slowTick % 4 == 0) {
+                lastThrottle = parseOneByte(sendCmd(input, output, "0111"), "4111")?.let { (it * 100) / 255 }
+                lastLoad = parseOneByte(sendCmd(input, output, "0104"), "4104")?.let { (it * 100) / 255 }
+                lastIntake = parseOneByte(sendCmd(input, output, "010F"), "410F")?.minus(40)
+            }
+            slowTick++
 
             if (rpm != null) {
-                HudData.updateObd(rpm, temp ?: 0, spd ?: 0, volts)
+                HudData.updateObd(rpm, temp ?: 0, spd ?: 0, volts, lastThrottle, lastLoad, lastIntake)
             }
-            delay(180)
+            delay(150)
         }
     }
 
@@ -74,27 +95,39 @@ object Elm327Poller {
         return sb.toString().replace("\r", "").replace("\n", "").trim()
     }
 
-    private fun parseRpm(hex: String): Int? {
+    private fun parseOneByte(hex: String, header: String): Int? {
         val clean = hex.replace(" ", "")
-        val idx = clean.indexOf("410C")
+        val idx = clean.indexOf(header)
+        if (idx == -1 || clean.length < idx + 6) return null
+        return clean.substring(idx + 4, idx + 6).toIntOrNull(16)
+    }
+
+    private fun parseTwoByte(hex: String, header: String): Int? {
+        val clean = hex.replace(" ", "")
+        val idx = clean.indexOf(header)
         if (idx == -1 || clean.length < idx + 8) return null
         val a = clean.substring(idx + 4, idx + 6).toIntOrNull(16) ?: return null
         val b = clean.substring(idx + 6, idx + 8).toIntOrNull(16) ?: return null
-        return ((a * 256) + b) / 4
+        return (a * 256) + b
     }
 
-    private fun parseTemp(hex: String): Int? {
+    private fun parseDtcs(hex: String): List<String> {
         val clean = hex.replace(" ", "")
-        val idx = clean.indexOf("4105")
-        if (idx == -1 || clean.length < idx + 6) return null
-        val a = clean.substring(idx + 4, idx + 6).toIntOrNull(16) ?: return null
-        return a - 40
-    }
-
-    private fun parseSpeed(hex: String): Int? {
-        val clean = hex.replace(" ", "")
-        val idx = clean.indexOf("410D")
-        if (idx == -1 || clean.length < idx + 6) return null
-        return clean.substring(idx + 4, idx + 6).toIntOrNull(16)
+        val idx = clean.indexOf("43")
+        if (idx == -1) return emptyList()
+        val body = clean.substring(idx + 2)
+        val prefixes = charArrayOf('P', 'C', 'B', 'U')
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i + 3 < body.length) {
+            val chunk = body.substring(i, i + 4)
+            i += 4
+            if (chunk == "0000") continue
+            val firstNibble = chunk[0].digitToIntOrNull(16) ?: continue
+            val letter = prefixes[(firstNibble shr 2) and 0x3]
+            val secondDigit = firstNibble and 0x3
+            out.add("$letter$secondDigit${chunk.substring(1)}")
+        }
+        return out
     }
 }

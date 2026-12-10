@@ -2,36 +2,104 @@ package com.vstrom.hud
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.max
 
 data class TelemetryState(
+    val activeTab: Int = 0, // 0 = HUD, 1 = OBD/SENSORS, 2 = TRIP & APPS
     val speedKmh: Int = 0,
+    val gpsSpeedKmh: Int = 0,
+    val obdSpeedKmh: Int? = null,
+    val maxSpeedKmh: Int = 0,
     val speedSource: String = "GPS",
     val rpm: Int? = null,
     val engineTempC: Int? = null,
+    val peakTempC: Int? = null,
+    val intakeTempC: Int? = null,
+    val throttlePct: Int? = null,
+    val engineLoadPct: Int? = null,
     val batteryVolts: Double? = null,
     val obdConnected: Boolean = false,
+    val dtcCodes: List<String> = emptyList(),
+    val dtcStatus: String = "NO SCAN YET",
+    val headingDeg: Int = 0,
+    val tripDistanceKm: Double = 0.0,
+    val tripStartMs: Long = System.currentTimeMillis(),
     val navTitle: String = "",
     val navSubtext: String = ""
 )
 
 object HudData {
     val state = MutableStateFlow(TelemetryState())
+    private var lastSpeedUpdateMs: Long = 0L
 
-    fun updateGpsSpeed(kmh: Int) {
-        state.update {
-            if (!it.obdConnected) it.copy(speedKmh = kmh, speedSource = "GPS") else it
-        }
+    fun setTab(index: Int) {
+        state.update { it.copy(activeTab = index.coerceIn(0, 2)) }
     }
 
-    fun updateObd(rpm: Int, tempC: Int, speedKmh: Int, volts: Double) {
-        state.update {
-            it.copy(
+    fun updateHeading(deg: Int) {
+        state.update { it.copy(headingDeg = (deg + 360) % 360) }
+    }
+
+    fun updateGpsSpeed(kmh: Int) {
+        val now = System.currentTimeMillis()
+        state.update { cur ->
+            val dtHours = if (lastSpeedUpdateMs > 0L) ((now - lastSpeedUpdateMs).coerceIn(0L, 5000L)) / 3600000.0 else 0.0
+            val addedKm = if (!cur.obdConnected && kmh >= 2) kmh * dtHours else 0.0
+            val activeSpeed = if (!cur.obdConnected) kmh else cur.speedKmh
+            cur.copy(
+                gpsSpeedKmh = kmh,
+                speedKmh = activeSpeed,
+                maxSpeedKmh = max(cur.maxSpeedKmh, activeSpeed),
+                speedSource = if (cur.obdConnected) "OBD2" else "GPS",
+                tripDistanceKm = cur.tripDistanceKm + addedKm
+            )
+        }
+        lastSpeedUpdateMs = now
+    }
+
+    fun updateObd(
+        rpm: Int,
+        tempC: Int,
+        spdKmh: Int,
+        volts: Double,
+        throttle: Int?,
+        load: Int?,
+        intakeC: Int?
+    ) {
+        val now = System.currentTimeMillis()
+        state.update { cur ->
+            val dtHours = if (lastSpeedUpdateMs > 0L) ((now - lastSpeedUpdateMs).coerceIn(0L, 5000L)) / 3600000.0 else 0.0
+            val addedKm = if (spdKmh >= 2) spdKmh * dtHours else 0.0
+            val newPeak = cur.peakTempC?.let { max(it, tempC) } ?: tempC
+            cur.copy(
                 obdConnected = true,
                 rpm = rpm,
                 engineTempC = tempC,
-                speedKmh = speedKmh,
+                peakTempC = newPeak,
+                obdSpeedKmh = spdKmh,
+                speedKmh = spdKmh,
+                maxSpeedKmh = max(cur.maxSpeedKmh, spdKmh),
                 speedSource = "OBD2",
-                batteryVolts = volts
+                batteryVolts = volts,
+                throttlePct = throttle,
+                engineLoadPct = load,
+                intakeTempC = intakeC,
+                tripDistanceKm = cur.tripDistanceKm + addedKm
+            )
+        }
+        lastSpeedUpdateMs = now
+    }
+
+    fun updateDtc(codes: List<String>, status: String) {
+        state.update { it.copy(dtcCodes = codes, dtcStatus = status) }
+    }
+
+    fun resetTrip() {
+        state.update {
+            it.copy(
+                tripDistanceKm = 0.0,
+                maxSpeedKmh = 0,
+                tripStartMs = System.currentTimeMillis()
             )
         }
     }
