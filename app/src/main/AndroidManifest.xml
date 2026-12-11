@@ -16,6 +16,8 @@
         </intent>
     </queries>
 
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
@@ -45,5 +47,13 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+            <receiver
+            android:name="com.vstrom.hud.BleIgnitionReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.vstrom.hud.ACTION_CLUSTER_FOUND" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

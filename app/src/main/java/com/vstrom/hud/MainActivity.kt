@@ -39,6 +39,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ZukiHudBinder.bind(this)
         enableTrueFullscreen()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.attributes = window.attributes.apply { screenBrightness = 1.0f }
@@ -487,7 +488,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         }
         val rpmReadout = when {
             !rpmActive -> "RPM STANDBY (DEC 15)"
-            curRpm >= 9500f -> "${curRpm.toInt()} RPM • SHIFT!"
+            curRpm >= 9500f -> "${curRpm.toInt()} RPM â€¢ SHIFT!"
             else -> "${curRpm.toInt()} RPM"
         }
         canvas.drawText(rpmReadout, innerLeft, innerTop + 20f, textPaint)
@@ -501,7 +502,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         textPaint.textAlign = Paint.Align.RIGHT
         textPaint.textSize = 22f
         textPaint.color = Color.parseColor("#94A3B8")
-        canvas.drawText("HDG ${telemetry.headingDeg}° ${cardinal(telemetry.headingDeg)} • MAX ${telemetry.maxSpeedKmh}", innerRight, innerTop + 20f, textPaint)
+        canvas.drawText("HDG ${telemetry.headingDeg}Â° ${cardinal(telemetry.headingDeg)} â€¢ MAX ${telemetry.maxSpeedKmh}", innerRight, innerTop + 20f, textPaint)
 
         // =========================================================================
         // 4. LEFT WIDGET: GRAPHICAL LEAN HORIZON DIAL + ZERO BUTTON
@@ -516,7 +517,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         borderPaint.color = Color.parseColor("#1E293B")
         canvas.drawCircle(dialCx, dialCy, dialR, borderPaint)
 
-        // Top banking arc (-45° to +45°)
+        // Top banking arc (-45Â° to +45Â°)
         val arcRect = RectF(dialCx - dialR + 10f, dialCy - dialR + 10f, dialCx + dialR - 10f, dialCy + dialR - 10f)
         borderPaint.strokeWidth = 6f
         borderPaint.color = Color.parseColor("#1E293B")
@@ -543,15 +544,15 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         textPaint.textSize = 30f
         textPaint.color = Color.WHITE
         val leanTxt = when {
-            leanInt < 0 -> "L ${abs(leanInt)}°"
-            leanInt > 0 -> "R ${leanInt}°"
-            else -> "0°"
+            leanInt < 0 -> "L ${abs(leanInt)}Â°"
+            leanInt > 0 -> "R ${leanInt}Â°"
+            else -> "0Â°"
         }
         canvas.drawText(leanTxt, dialCx, dialCy - 16f, textPaint)
 
         textPaint.textSize = 16f
         textPaint.color = Color.parseColor("#94A3B8")
-        canvas.drawText("MAX L${telemetry.peakLeftDeg}° / R${telemetry.peakRightDeg}°", dialCx, dialCy + 42f, textPaint)
+        canvas.drawText("MAX L${telemetry.peakLeftDeg}Â° / R${telemetry.peakRightDeg}Â°", dialCx, dialCy + 42f, textPaint)
 
         drawButton(canvas, innerLeft + 15f, dialCy + dialR + 12f, innerLeft + 215f, dialCy + dialR + 58f, "ZERO LEAN", Color.parseColor("#111827"), Color.parseColor("#38BDF8"), "ZERO_LEAN")
 
@@ -580,7 +581,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         val gear = estimateVStromGear(curSpeed.toInt(), if (rpmActive) curRpm.toInt() else null)
         textPaint.textSize = 23f
         textPaint.color = Color.parseColor("#38BDF8")
-        canvas.drawText("KM/H • ${if (telemetry.demoMode) "DEMO" else telemetry.speedSource} • GEAR $gear", speedCx, frameRect.bottom - 18f, textPaint)
+        canvas.drawText("KM/H â€¢ ${if (telemetry.demoMode) "DEMO" else telemetry.speedSource} â€¢ GEAR $gear", speedCx, frameRect.bottom - 18f, textPaint)
 
         // =========================================================================
         // 6. RIGHT WIDGET: GOOGLE MAPS TURN CARD (WHEN NAVIGATION ACTIVE)
@@ -623,7 +624,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         val tempRatio = tempVal?.let { ((it - 40f) / 90f).coerceIn(0.08f, 1f) } ?: 0.35f
         drawGraphicalBarTile(
             canvas, margin, tileTop, margin + tileW, tileBot,
-            "ENGINE TEMP", tempVal?.let { "$it°C" } ?: "ZUKI BG", tempCol, tempRatio
+            "ENGINE TEMP", tempVal?.let { "$itÂ°C" } ?: "ZUKI BG", tempCol, tempRatio
         )
 
         val voltVal = telemetry.batteryVolts ?: if (telemetry.demoMode) 14.2 else null
@@ -693,11 +694,11 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
 
         val items = listOf(
             Triple("GPS VS OBD SPEED", "${telemetry.gpsSpeedKmh} / ${telemetry.obdSpeedKmh ?: "--"} KM/H", Color.WHITE),
-            Triple("COOLANT / PEAK TEMP", "${telemetry.engineTempC ?: "--"}° / ${telemetry.peakTempC ?: "--"}°C", Color.parseColor("#22C55E")),
+            Triple("COOLANT / PEAK TEMP", "${telemetry.engineTempC ?: "--"}Â° / ${telemetry.peakTempC ?: "--"}Â°C", Color.parseColor("#22C55E")),
             Triple("ENGINE RPM", "${telemetry.rpm ?: "--"} RPM", Color.parseColor("#38BDF8")),
             Triple("THROTTLE POS (0111)", "${telemetry.throttlePct ?: "--"} %", Color.parseColor("#F59E0B")),
             Triple("ENGINE LOAD (0104)", "${telemetry.engineLoadPct ?: "--"} %", Color.WHITE),
-            Triple("INTAKE TEMP (010F)", "${telemetry.intakeTempC ?: "--"} °C", Color.parseColor("#94A3B8"))
+            Triple("INTAKE TEMP (010F)", "${telemetry.intakeTempC ?: "--"} Â°C", Color.parseColor("#94A3B8"))
         )
 
         items.forEachIndexed { idx, (label, value, col) ->
@@ -733,7 +734,7 @@ class HudCanvasView(context: Context, private val onAction: (String) -> Unit) : 
         val avgSpeed = ((telemetry.tripDistanceKm / (elapsedMin / 60.0))).toInt()
         val boxW = (w - pad * 2 - 32f) / 3f
 
-        drawGraphicalBarTile(canvas, pad, 72f, pad + boxW, 200f, "TRIP / PEAK LEAN", "${String.format("%.1f", telemetry.tripDistanceKm)}KM • L${telemetry.peakLeftDeg}°/R${telemetry.peakRightDeg}°", Color.WHITE, 0.6f)
+        drawGraphicalBarTile(canvas, pad, 72f, pad + boxW, 200f, "TRIP / PEAK LEAN", "${String.format("%.1f", telemetry.tripDistanceKm)}KM â€¢ L${telemetry.peakLeftDeg}Â°/R${telemetry.peakRightDeg}Â°", Color.WHITE, 0.6f)
         drawGraphicalBarTile(canvas, pad + boxW + 16f, 72f, pad + boxW * 2 + 16f, 200f, "TOP / AVG SPEED", "${telemetry.maxSpeedKmh} / $avgSpeed KM/H", Color.parseColor("#38BDF8"), 0.5f)
         drawButton(canvas, pad + (boxW + 16f) * 2, 72f, w - pad, 200f, "RESET TRIP", Color.parseColor("#1E293B"), Color.parseColor("#F59E0B"), "RESET_TRIP")
 
