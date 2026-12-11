@@ -1,6 +1,15 @@
 package com.vstrom.hud
 
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.PendingIntent
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.content.Intent
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
@@ -12,7 +21,102 @@ import android.widget.TextView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+sealed class ZukiUiState {
+    object Scanning : ZukiUiState()
+    data class Available(val device: BluetoothDevice, val name: String) : ZukiUiState()
+    data class Connecting(val name: String) : ZukiUiState()
+    data class Live(val name: String) : ZukiUiState()
+}
+
+@SuppressLint("MissingPermission")
+object ZukiBleBridge {
+    private val _state = MutableStateFlow<ZukiUiState>(ZukiUiState.Scanning)
+    val state: StateFlow<ZukiUiState> = _state.asStateFlow()
+
+    private var lastDevice: BluetoothDevice? = null
+    private var lastName: String = "SBM010025770"
+    private var hasReceivedPackets = false
+
+    fun onScanResult(result: ScanResult) {
+        val dev = result.device ?: return
+        val advName = result.scanRecord?.deviceName ?: dev.name ?: return
+        if (advName.startsWith("SBM01", ignoreCase = true) || advName.startsWith("SUZUKI", ignoreCase = true)) {
+            lastDevice = dev
+            lastName = advName
+            if (_state.value is ZukiUiState.Scanning) {
+                _state.value = ZukiUiState.Available(dev, advName)
+            }
+        }
+    }
+
+    fun prepareAndConnect(device: BluetoothDevice): BluetoothDevice {
+        lastDevice = device
+        val name = device.name ?: lastName
+        lastName = name
+        hasReceivedPackets = false
+        if (device.bondState != BluetoothDevice.BOND_BONDED) {
+            _state.value = ZukiUiState.Connecting("PAIRING " + name)
+            try { device.createBond() } catch (_: Exception) {}
+        } else {
+            _state.value = ZukiUiState.Connecting(name)
+        }
+        return device
+    }
+
+    fun onPacketReceived() {
+        if (!hasReceivedPackets) {
+            hasReceivedPackets = true
+            _state.value = ZukiUiState.Live(lastName)
+        }
+    }
+
+    fun onIgnitionDetected(context: Context, device: BluetoothDevice, name: String) {
+        lastDevice = device
+        lastName = name
+        _state.value = ZukiUiState.Connecting(name)
+    }
+
+    fun onPillTapped(activity: Activity) {
+        val dev = lastDevice
+        if (dev != null && dev.bondState != BluetoothDevice.BOND_BONDED) {
+            _state.value = ZukiUiState.Connecting("PAIRING " + lastName)
+            try { dev.createBond() } catch (_: Exception) {}
+        } else {
+            hasReceivedPackets = false
+            _state.value = ZukiUiState.Scanning
+        }
+        try {
+            val cls = SuzukiBlePoller::class.java
+            val inst = cls.getDeclaredField("INSTANCE").get(null)
+            val m = cls.methods.firstOrNull { it.name == "start" && it.parameterTypes.isNotEmpty() && Context::class.java.isAssignableFrom(it.parameterTypes[0]) }
+            if (m != null && m.parameterTypes.size == 1) {
+                m.invoke(inst, activity)
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun registerIgnitionScan(context: Context) {
+        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val scanner = manager?.adapter?.bluetoothLeScanner ?: return
+        val intent = Intent(context, BleIgnitionReceiver::class.java).apply {
+            action = BleIgnitionReceiver.ACTION_CLUSTER_FOUND
+        }
+        val flags = if (Build.VERSION.SDK_INT >= 31) {
+            PendingIntent.FLAG_UPDATE_CURRENT or 33554432
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pendingIntent = PendingIntent.getBroadcast(context, 2501, intent, flags)
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build()
+        val filters = listOf(ScanFilter.Builder().setDeviceName("SBM010025770").build())
+        try { scanner.startScan(filters, settings, pendingIntent) } catch (_: Exception) {}
+    }
+}
 
 object ZukiHudBinder {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -23,42 +127,32 @@ object ZukiHudBinder {
             activity.setTurnScreenOn(true)
         }
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-        SuzukiBlePoller.init(activity)
-        SuzukiBlePoller.startScan(activity, autoConnectIfSaved = true)
+        ZukiBleBridge.registerIgnitionScan(activity.applicationContext)
 
         val root = activity.window.decorView
         root.post {
             val pill = findZukiTextView(root) ?: createOverlayPill(activity)
-            pill.setOnClickListener { SuzukiBlePoller.onHudPillTapped(activity) }
+            pill.setOnClickListener { ZukiBleBridge.onPillTapped(activity) }
 
             scope.launch {
-                SuzukiBlePoller.state.collect { bleState ->
-                    pill.setOnClickListener { SuzukiBlePoller.onHudPillTapped(activity) }
-                    when (bleState) {
-                        is ClusterBleState.Idle -> {
-                            pill.text = "ZUKI IDLE - TAP"
-                            pill.setTextColor(0xFF94A3B8.toInt())
-                        }
-                        is ClusterBleState.Scanning -> {
+                ZukiBleBridge.state.collect { ui ->
+                    pill.setOnClickListener { ZukiBleBridge.onPillTapped(activity) }
+                    when (ui) {
+                        is ZukiUiState.Scanning -> {
                             pill.text = "ZUKI SCAN..."
                             pill.setTextColor(0xFF38BDF8.toInt())
                         }
-                        is ClusterBleState.Available -> {
-                            pill.text = bleState.name + " - TAP"
+                        is ZukiUiState.Available -> {
+                            pill.text = ui.name + " - TAP"
                             pill.setTextColor(0xFFF59E0B.toInt())
                         }
-                        is ClusterBleState.Connecting -> {
-                            pill.text = "LINKING " + bleState.name + "..."
+                        is ZukiUiState.Connecting -> {
+                            pill.text = ui.name + "..."
                             pill.setTextColor(0xFFF59E0B.toInt())
                         }
-                        is ClusterBleState.Connected -> {
-                            pill.text = "ZUKI LIVE - " + bleState.name
+                        is ZukiUiState.Live -> {
+                            pill.text = "ZUKI LIVE - " + ui.name
                             pill.setTextColor(0xFF10B981.toInt())
-                        }
-                        is ClusterBleState.Error -> {
-                            pill.text = bleState.message + " - TAP"
-                            pill.setTextColor(0xFFEF4444.toInt())
                         }
                     }
                 }

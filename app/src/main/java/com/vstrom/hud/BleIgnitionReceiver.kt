@@ -7,7 +7,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-
 class BleIgnitionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_CLUSTER_FOUND = "com.vstrom.hud.ACTION_CLUSTER_FOUND"
@@ -24,6 +23,7 @@ class BleIgnitionReceiver : BroadcastReceiver() {
         val device = match.device ?: return
         val name = match.scanRecord?.deviceName ?: device.name ?: "SBM010025770"
 
+        ZukiBleBridge.onIgnitionDetected(context.applicationContext, device, name)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -32,6 +32,5 @@ class BleIgnitionReceiver : BroadcastReceiver() {
             )
         }
         context.startActivity(launchIntent)
-        SuzukiBlePoller.connectToDevice(context.applicationContext, device, name)
     }
 }
