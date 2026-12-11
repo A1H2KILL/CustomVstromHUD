@@ -37,7 +37,7 @@ object ZukiHudBinder {
                     pill.setOnClickListener { SuzukiBlePoller.onHudPillTapped(activity) }
                     when (bleState) {
                         is ClusterBleState.Idle -> {
-                            pill.text = "ZUKI IDLE • TAP"
+                            pill.text = "ZUKI IDLE - TAP"
                             pill.setTextColor(0xFF94A3B8.toInt())
                         }
                         is ClusterBleState.Scanning -> {
@@ -45,19 +45,19 @@ object ZukiHudBinder {
                             pill.setTextColor(0xFF38BDF8.toInt())
                         }
                         is ClusterBleState.Available -> {
-                            pill.text = "${bleState.name} • TAP"
+                            pill.text = bleState.name + " - TAP"
                             pill.setTextColor(0xFFF59E0B.toInt())
                         }
                         is ClusterBleState.Connecting -> {
-                            pill.text = "LINKING ${bleState.name}..."
+                            pill.text = "LINKING " + bleState.name + "..."
                             pill.setTextColor(0xFFF59E0B.toInt())
                         }
                         is ClusterBleState.Connected -> {
-                            pill.text = "ZUKI LIVE • ${bleState.name}"
+                            pill.text = "ZUKI LIVE - " + bleState.name
                             pill.setTextColor(0xFF10B981.toInt())
                         }
                         is ClusterBleState.Error -> {
-                            pill.text = "${bleState.message} • TAP"
+                            pill.text = bleState.message + " - TAP"
                             pill.setTextColor(0xFFEF4444.toInt())
                         }
                     }

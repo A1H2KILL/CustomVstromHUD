@@ -141,7 +141,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 400L, 0f, this)
         }
         Elm327Poller.start(lifecycleScope)
-        SuzukiBlePoller.start(this, lifecycleScope)
+        SuzukiBlePoller.start(this)
     }
 
     override fun onLocationChanged(location: Location) {

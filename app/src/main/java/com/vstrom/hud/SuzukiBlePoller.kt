@@ -48,6 +48,9 @@ object SuzukiBlePoller {
     private val _state = MutableStateFlow<ClusterBleState>(ClusterBleState.Idle)
     val state: StateFlow<ClusterBleState> = _state.asStateFlow()
 
+    val isConnected: Boolean
+        get() = _state.value is ClusterBleState.Connected
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var bluetoothGatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
@@ -63,9 +66,19 @@ object SuzukiBlePoller {
         }
     }
 
-    fun start(context: Context) {
+    fun start(context: Context, vararg extra: Any?) {
         init(context)
         startScan(context, autoConnectIfSaved = true)
+    }
+
+    fun stop() {
+        appContext?.let { stopScan(it) }
+        disconnect()
+    }
+
+    fun stop(context: Context) {
+        stopScan(context)
+        disconnect()
     }
 
     fun init(context: Context) {
@@ -131,7 +144,7 @@ object SuzukiBlePoller {
 
             override fun onScanFailed(errorCode: Int) {
                 activeScanCallback = null
-                _state.value = ClusterBleState.Error("SCAN ERR $errorCode")
+                _state.value = ClusterBleState.Error("SCAN ERR " + errorCode)
             }
         }
 
@@ -192,7 +205,7 @@ object SuzukiBlePoller {
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                _state.value = ClusterBleState.Error("SVC ERR $status")
+                _state.value = ClusterBleState.Error("SVC ERR " + status)
                 return
             }
             val service = gatt.getService(SERVICE_UUID) ?: run {
@@ -261,8 +274,7 @@ object SuzukiBlePoller {
 
     private fun pushToHudData(speedKmh: Int, engineTempC: Int, fuelBars: Int, odometerKm: Int) {
         try {
-            val pkgName = this::class.java.`package`?.name ?: return
-            val cls = Class.forName("$pkgName.HudData")
+            val cls = Class.forName("com.vstrom.hud.HudData")
             val instance = cls.declaredFields.firstOrNull { it.name == "INSTANCE" }
                 ?.apply { isAccessible = true }?.get(null) ?: return
 
@@ -313,7 +325,7 @@ object SuzukiBlePoller {
         try {
             scanner.startScan(filters, settings, pendingIntent)
         } catch (e: Exception) {
-            Log.e(TAG, "PendingIntent scan failed: ${e.message}")
+            Log.e(TAG, "PendingIntent scan failed: " + e.message)
         }
     }
 
