@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ota_build_stamp" translatable="false">local-dev</string>
+</resources>

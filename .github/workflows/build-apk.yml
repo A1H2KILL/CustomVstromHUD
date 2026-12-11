@@ -1,9 +1,12 @@
-name: Build VStrom HUD APK
+name: Build & Publish VStrom HUD OTA
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -24,6 +27,18 @@ jobs:
       - name: Accept preinstalled Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
+      - name: Stamp OTA build version
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          STAMP="run-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          mkdir -p app/src/main/res/values
+          cat <<EOF > app/src/main/res/values/ota_build.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="ota_build_stamp" translatable="false">${STAMP}</string>
+          </resources>
+          EOF
+
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -32,8 +47,30 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug --stacktrace
 
-      - name: Upload VStromHUD Debug APK
+      - name: Sign OTA APK with persistent keystore
+        run: |
+          RAW_APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          if [ -f "app/ota.jks" ]; then
+            "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" aligned.apk
+            "$BUILD_TOOLS/apksigner" sign --ks app/ota.jks --ks-pass pass:vstrom123 --out VStromHUD-ota.apk aligned.apk
+          else
+            cp "$RAW_APK" VStromHUD-ota.apk
+          fi
+
+      - name: Publish OTA Release (latest-ota)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          STAMP="run-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          gh release delete latest-ota --yes || true
+          gh release create latest-ota VStromHUD-ota.apk \
+            --title "${STAMP}" \
+            --notes "Automated OTA build from commit ${SHORT_SHA}"
+
+      - name: Upload VStromHUD Debug Artifact
         uses: actions/upload-artifact@v4
         with:
           name: VStromHUD-debug
-          path: app/build/outputs/apk/debug/*.apk
+          path: VStromHUD-ota.apk

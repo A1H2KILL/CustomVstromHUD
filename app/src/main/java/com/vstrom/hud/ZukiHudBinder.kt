@@ -25,16 +25,19 @@ object ZukiHudBinder {
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         SuzukiBlePoller.init(activity)
+        OtaUpdater.checkForUpdates(activity, manual = false)
         SuzukiBlePoller.startScan(activity, autoConnectIfSaved = true)
 
         val root = activity.window.decorView
         root.post {
             val pill = findZukiTextView(root) ?: createOverlayPill(activity)
             pill.setOnClickListener { SuzukiBlePoller.onHudPillTapped(activity) }
+            pill.setOnLongClickListener { OtaUpdater.checkForUpdates(activity, manual = true); true }
 
             scope.launch {
                 SuzukiBlePoller.state.collect { bleState ->
                     pill.setOnClickListener { SuzukiBlePoller.onHudPillTapped(activity) }
+            pill.setOnLongClickListener { OtaUpdater.checkForUpdates(activity, manual = true); true }
                     when (bleState) {
                         is ClusterBleState.Idle -> {
                             pill.text = "ZUKI IDLE - TAP"
