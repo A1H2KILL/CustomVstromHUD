@@ -23,7 +23,6 @@ class BleIgnitionReceiver : BroadcastReceiver() {
         val device = match.device ?: return
         val name = match.scanRecord?.deviceName ?: device.name ?: "SBM010025770"
 
-        ZukiBleBridge.onIgnitionDetected(device, name)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -32,5 +31,6 @@ class BleIgnitionReceiver : BroadcastReceiver() {
             )
         }
         context.startActivity(launchIntent)
+        SuzukiBlePoller.connectToDevice(context.applicationContext, device, name)
     }
 }
