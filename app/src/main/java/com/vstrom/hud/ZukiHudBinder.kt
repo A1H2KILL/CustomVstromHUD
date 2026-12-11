@@ -1,15 +1,17 @@
 package com.vstrom.hud
 
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
-import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,22 +20,42 @@ import kotlinx.coroutines.launch
 object ZukiHudBinder {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    fun bind(activity: Activity) {
-        if (Build.VERSION.SDK_INT >= 27) {
-            activity.setShowWhenLocked(true)
-            activity.setTurnScreenOn(true)
+    fun requestMissingPermissions(activity: Activity) {
+        val perms = mutableListOf(
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+            android.Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= 31) {
+            perms.add("android.permission.BLUETOOTH_SCAN")
+            perms.add("android.permission.BLUETOOTH_CONNECT")
         }
-        activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(activity, missing.toTypedArray(), 9001)
+        } else {
+            SuzukiBlePoller.init(activity)
+            SuzukiBlePoller.startScan(activity, autoConnectIfSaved = true)
+        }
+    }
 
-        SuzukiBlePoller.init(activity)
-        SuzukiBlePoller.startScan(activity, autoConnectIfSaved = true)
+    fun bind(activity: Activity) {
+        try {
+            if (Build.VERSION.SDK_INT >= 27) {
+                activity.setShowWhenLocked(true)
+                activity.setTurnScreenOn(true)
+            }
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } catch (_: Exception) {}
+
+        requestMissingPermissions(activity)
         OtaUpdater.checkForUpdates(activity, manual = false)
 
         val root = activity.window.decorView
         root.post {
             val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return@post
 
-            // Mount hardware-accelerated 60 FPS RealDashCockpitView
             val cockpitView = RealDashCockpitView(activity)
             content.removeAllViews()
             content.addView(
@@ -44,7 +66,6 @@ object ZukiHudBinder {
                 )
             )
 
-            // Top floating control bar: ZUKI BLE | THEME | DEMO | OTA
             val topBar = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -68,7 +89,13 @@ object ZukiHudBinder {
             )
             content.addView(topBar, barLp)
 
-            zukiPill.setOnClickListener { SuzukiBlePoller.onHudPillTapped(activity) }
+            zukiPill.setOnClickListener {
+                if (!SuzukiBlePoller.hasRequiredPermissions(activity)) {
+                    requestMissingPermissions(activity)
+                } else {
+                    SuzukiBlePoller.onHudPillTapped(activity)
+                }
+            }
             zukiPill.setOnLongClickListener {
                 OtaUpdater.checkForUpdates(activity, manual = true)
                 true
