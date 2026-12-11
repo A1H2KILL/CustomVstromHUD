@@ -18,7 +18,7 @@ object ZukiHudBinder {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     fun bind(activity: Activity) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        if (Build.VERSION.SDK_INT >= 27) {
             activity.setShowWhenLocked(true)
             activity.setTurnScreenOn(true)
         }

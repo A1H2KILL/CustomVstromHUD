@@ -1,4 +1,4 @@
-﻿package com.vstrom.hud
+package com.vstrom.hud
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -168,23 +168,5 @@ object HudData {
 
     fun updateNav(title: String, subtext: String) {
         state.update { it.copy(navTitle = title, navSubtext = subtext) }
-    }
-
-    fun updateClusterTelemetry(speedKmh: Int, engineTempC: Int, fuelBars: Int, odometerKm: Int) {
-        try {
-            val cls = this::class.java
-            listOf("speed", "speedKmh", "clusterSpeed").forEach { n ->
-                cls.declaredFields.firstOrNull { it.name.equals(n, true) }?.apply { isAccessible = true; set(this@HudData, speedKmh) }
-            }
-            listOf("engineTemp", "engineTempC", "coolantTemp", "oilTemp").forEach { n ->
-                cls.declaredFields.firstOrNull { it.name.equals(n, true) }?.apply { isAccessible = true; set(this@HudData, engineTempC) }
-            }
-            listOf("fuel", "fuelBars", "fuelLevel").forEach { n ->
-                cls.declaredFields.firstOrNull { it.name.equals(n, true) }?.apply { isAccessible = true; set(this@HudData, fuelBars) }
-            }
-            listOf("odo", "odometer", "odometerKm").forEach { n ->
-                cls.declaredFields.firstOrNull { it.name.equals(n, true) }?.apply { isAccessible = true; set(this@HudData, odometerKm) }
-            }
-        } catch (_: Exception) {}
     }
 }

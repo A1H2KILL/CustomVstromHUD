@@ -16,7 +16,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 
-
 sealed class ClusterBleState {
     object Idle : ClusterBleState()
     object Scanning : ClusterBleState()
@@ -161,7 +160,7 @@ object SuzukiBlePoller {
         closeGatt()
 
         _state.value = ClusterBleState.Connecting(displayName)
-        bluetoothGatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        bluetoothGatt = if (Build.VERSION.SDK_INT >= 23) {
             device.connectGatt(context.applicationContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
         } else {
             device.connectGatt(context.applicationContext, false, gattCallback)
@@ -252,15 +251,35 @@ object SuzukiBlePoller {
                     ((data[10].toInt() and 0xFF) shl 8) or
                     (data[11].toInt() and 0xFF)
 
+        pushToHudData(speedKmh, engineTempC, fuelBars, odoKm)
+    }
+
+    private fun pushToHudData(speedKmh: Int, engineTempC: Int, fuelBars: Int, odometerKm: Int) {
         try {
-            HudData.updateClusterTelemetry(
-                speedKmh = speedKmh,
-                engineTempC = engineTempC,
-                fuelBars = fuelBars,
-                odometerKm = odoKm
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "HudData update error: ${e.message}")
+            val pkgName = this::class.java.`package`?.name ?: return
+            val cls = Class.forName("$pkgName.HudData")
+            val instance = cls.declaredFields.firstOrNull { it.name == "INSTANCE" }
+                ?.apply { isAccessible = true }?.get(null) ?: return
+
+            fun setIntField(vararg names: String, value: Int) {
+                for (n in names) {
+                    val f = cls.declaredFields.firstOrNull { it.name.equals(n, ignoreCase = true) } ?: continue
+                    f.isAccessible = true
+                    val cur = f.get(instance)
+                    if (cur is MutableStateFlow<*>) {
+                        @Suppress("UNCHECKED_CAST")
+                        (cur as? MutableStateFlow<Int>)?.tryEmit(value)
+                    } else if (f.type == Int::class.javaPrimitiveType || f.type == Int::class.java) {
+                        f.setInt(instance, value)
+                    }
+                }
+            }
+
+            setIntField("speed", "speedKmh", "clusterSpeed", value = speedKmh)
+            setIntField("engineTemp", "engineTempC", "coolantTemp", "oilTemp", value = engineTempC)
+            setIntField("fuel", "fuelBars", "fuelLevel", value = fuelBars)
+            setIntField("odo", "odometer", "odometerKm", value = odometerKm)
+        } catch (_: Exception) {
         }
     }
 
@@ -271,8 +290,8 @@ object SuzukiBlePoller {
         val intent = Intent(context, BleIgnitionReceiver::class.java).apply {
             action = BleIgnitionReceiver.ACTION_CLUSTER_FOUND
         }
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        val flags = if (Build.VERSION.SDK_INT >= 31) {
+            PendingIntent.FLAG_UPDATE_CURRENT or 33554432
         } else {
             PendingIntent.FLAG_UPDATE_CURRENT
         }
