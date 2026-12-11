@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,43 +26,96 @@ object ZukiHudBinder {
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         SuzukiBlePoller.init(activity)
-        OtaUpdater.checkForUpdates(activity, manual = false)
         SuzukiBlePoller.startScan(activity, autoConnectIfSaved = true)
+        OtaUpdater.checkForUpdates(activity, manual = false)
 
         val root = activity.window.decorView
         root.post {
-            val pill = findZukiTextView(root) ?: createOverlayPill(activity)
-            pill.setOnClickListener { SuzukiBlePoller.onHudPillTapped(activity) }
-            pill.setOnLongClickListener { OtaUpdater.checkForUpdates(activity, manual = true); true }
+            val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return@post
+
+            // Mount hardware-accelerated 60 FPS RealDashCockpitView
+            val cockpitView = RealDashCockpitView(activity)
+            content.removeAllViews()
+            content.addView(
+                cockpitView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+
+            // Top floating control bar: ZUKI BLE | THEME | DEMO | OTA
+            val topBar = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(18, 12, 18, 8)
+            }
+
+            val zukiPill = makePill(activity, "ZUKI SCAN...", 0xFF38BDF8.toInt())
+            val themePill = makePill(activity, "THEME: " + cockpitView.currentTheme.label, 0xFFE2E8F0.toInt())
+            val demoPill = makePill(activity, "DEMO: OFF", 0xFF94A3B8.toInt())
+            val otaPill = makePill(activity, "OTA", 0xFF94A3B8.toInt())
+
+            topBar.addView(zukiPill)
+            topBar.addView(themePill)
+            topBar.addView(demoPill)
+            topBar.addView(otaPill)
+
+            val barLp = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            )
+            content.addView(topBar, barLp)
+
+            zukiPill.setOnClickListener { SuzukiBlePoller.onHudPillTapped(activity) }
+            zukiPill.setOnLongClickListener {
+                OtaUpdater.checkForUpdates(activity, manual = true)
+                true
+            }
+
+            themePill.setOnClickListener {
+                val next = cockpitView.cycleTheme()
+                themePill.text = "THEME: " + next.label
+            }
+
+            demoPill.setOnClickListener {
+                val nextDemo = !cockpitView.demoMode
+                cockpitView.demoMode = nextDemo
+                demoPill.text = if (nextDemo) "DEMO: ON" else "DEMO: OFF"
+                demoPill.setTextColor(if (nextDemo) 0xFF10B981.toInt() else 0xFF94A3B8.toInt())
+            }
+
+            otaPill.setOnClickListener {
+                OtaUpdater.checkForUpdates(activity, manual = true)
+            }
 
             scope.launch {
                 SuzukiBlePoller.state.collect { bleState ->
-                    pill.setOnClickListener { SuzukiBlePoller.onHudPillTapped(activity) }
-            pill.setOnLongClickListener { OtaUpdater.checkForUpdates(activity, manual = true); true }
                     when (bleState) {
                         is ClusterBleState.Idle -> {
-                            pill.text = "ZUKI IDLE - TAP"
-                            pill.setTextColor(0xFF94A3B8.toInt())
+                            zukiPill.text = "ZUKI IDLE - TAP"
+                            zukiPill.setTextColor(0xFF94A3B8.toInt())
                         }
                         is ClusterBleState.Scanning -> {
-                            pill.text = "ZUKI SCAN..."
-                            pill.setTextColor(0xFF38BDF8.toInt())
+                            zukiPill.text = "ZUKI SCAN..."
+                            zukiPill.setTextColor(0xFF38BDF8.toInt())
                         }
                         is ClusterBleState.Available -> {
-                            pill.text = bleState.name + " - TAP"
-                            pill.setTextColor(0xFFF59E0B.toInt())
+                            zukiPill.text = bleState.name + " - TAP"
+                            zukiPill.setTextColor(0xFFF59E0B.toInt())
                         }
                         is ClusterBleState.Connecting -> {
-                            pill.text = "LINKING " + bleState.name + "..."
-                            pill.setTextColor(0xFFF59E0B.toInt())
+                            zukiPill.text = "LINKING " + bleState.name + "..."
+                            zukiPill.setTextColor(0xFFF59E0B.toInt())
                         }
                         is ClusterBleState.Connected -> {
-                            pill.text = "ZUKI LIVE - " + bleState.name
-                            pill.setTextColor(0xFF10B981.toInt())
+                            zukiPill.text = "ZUKI LIVE - " + bleState.name
+                            zukiPill.setTextColor(0xFF10B981.toInt())
                         }
                         is ClusterBleState.Error -> {
-                            pill.text = bleState.message + " - TAP"
-                            pill.setTextColor(0xFFEF4444.toInt())
+                            zukiPill.text = bleState.message + " - TAP"
+                            zukiPill.setTextColor(0xFFEF4444.toInt())
                         }
                     }
                 }
@@ -69,41 +123,23 @@ object ZukiHudBinder {
         }
     }
 
-    private fun findZukiTextView(view: View): TextView? {
-        if (view is TextView && view.text.toString().contains("ZUKI", ignoreCase = true)) {
-            return view
-        }
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) {
-                val found = findZukiTextView(view.getChildAt(i))
-                if (found != null) return found
-            }
-        }
-        return null
-    }
-
-    private fun createOverlayPill(activity: Activity): TextView {
-        val tv = TextView(activity).apply {
-            text = "ZUKI SCAN..."
-            textSize = 12f
-            setTextColor(0xFF38BDF8.toInt())
-            setPadding(28, 12, 28, 12)
+    private fun makePill(activity: Activity, label: String, color: Int): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 11f
+            setTextColor(color)
+            setPadding(22, 10, 22, 10)
             background = GradientDrawable().apply {
-                setColor(0xCC0F172A.toInt())
-                cornerRadius = 40f
+                setColor(0xDD0B1220.toInt())
+                cornerRadius = 36f
                 setStroke(2, 0xFF334155.toInt())
             }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = 14
+            }
         }
-        val content = activity.findViewById<ViewGroup>(android.R.id.content)
-        val lp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.END
-        ).apply {
-            topMargin = 24
-            marginEnd = 24
-        }
-        content?.addView(tv, lp)
-        return tv
     }
 }

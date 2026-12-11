@@ -262,12 +262,21 @@ object SuzukiBlePoller {
         }
     }
 
+        private val handshakeWatchdog = Runnable {
+        if (!packetsVerified && bluetoothGatt != null) {
+            Log.w(TAG, "No 0xA537 telemetry within 4s; re-sending 0xA536 handshake...")
+            sendFrame(FRAME_HANDSHAKE_A536)
+        }
+    }
+
     private fun startTelemetryHandshake(gatt: BluetoothGatt) {
         val name = gatt.device.name ?: "SBM01"
         _state.value = ClusterBleState.Connecting("AUTH " + name)
         sendFrame(FRAME_HANDSHAKE_A536)
         mainHandler.removeCallbacks(heartbeatRunnable)
+        mainHandler.removeCallbacks(handshakeWatchdog)
         mainHandler.postDelayed(heartbeatRunnable, 500L)
+        mainHandler.postDelayed(handshakeWatchdog, 4000L)
     }
 
     private fun sendFrame(frame: ByteArray) {
