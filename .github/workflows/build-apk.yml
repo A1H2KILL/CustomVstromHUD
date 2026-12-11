@@ -12,6 +12,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
+          submodules: false
           persist-credentials: false
 
       - name: Set up JDK 17

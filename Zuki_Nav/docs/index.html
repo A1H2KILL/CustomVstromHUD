@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zuki Nav · Google Maps On Your Suzuki Dash</title>
+<meta name="description" content="Zuki Nav puts Google Maps turn-by-turn directions on the Suzuki Ride Connect dash, and tracks your trips, mileage and range. Free and open source.">
+<meta name="theme-color" content="#070A10">
+<meta property="og:title" content="Zuki Nav · Google Maps On Your Suzuki Dash">
+<meta property="og:description" content="Google Maps turn-by-turn on the Suzuki Ride Connect dash, plus trips, mileage and range. Free and open source.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='0' y1='0' x2='1' y2='0'%3E%3Cstop offset='0' stop-color='%232D6BFF'/%3E%3Cstop offset='.6' stop-color='%237FE0FF'/%3E%3Cstop offset='1' stop-color='%23FF4F8B'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='108' height='108' rx='26' fill='%230B1020'/%3E%3Cpath d='M28 78A33 33 0 1 1 80 78' fill='none' stroke='url(%23a)' stroke-width='9' stroke-linecap='round'/%3E%3Cpath d='M54 68V38M43 49l11-11 11 11' fill='none' stroke='%23fff' stroke-width='8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Rajdhani:wght@600;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#070A10; --text:#EEF2F8; --muted:#8792A6; --soft:#C9D0DC;
+  --card:rgba(255,255,255,.055); --border:rgba(255,255,255,.09); --track:rgba(255,255,255,.08);
+  --a1:#2D6BFF; --a2:#7FE0FF; --a3:#FF4F8B; --btn2:#8B5ECB; --on:#fff;
+  --ok:#4ADE9A; --warn:#FFC966;
+  --radius:22px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{
+  font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--text);line-height:1.6;
+  background:var(--bg);overflow-x:hidden;-webkit-font-smoothing:antialiased;
+}
+.aurora{position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:
+    radial-gradient(60vw 45vh at 100% 0%, color-mix(in srgb,var(--a1) 40%,transparent), transparent 70%),
+    radial-gradient(50vw 40vh at 0% 70%, color-mix(in srgb,var(--a3) 18%,transparent), transparent 70%),
+    radial-gradient(40vw 30vh at 60% 110%, color-mix(in srgb,var(--a2) 12%,transparent), transparent 70%);}
+a{color:inherit;text-decoration:none}
+.num{font-family:Rajdhani,"Arial Narrow",sans-serif;font-weight:700;letter-spacing:.01em}
+.wrap{max-width:1120px;margin:0 auto;padding:0 22px}
+.grad{background:linear-gradient(90deg,var(--a2),var(--a3));-webkit-background-clip:text;background-clip:text;color:transparent}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+.cap{font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);font-weight:600}
+.btn{display:inline-flex;align-items:center;gap:10px;padding:13px 22px;border-radius:16px;font-weight:600;font-size:15px;transition:transform .15s ease,box-shadow .2s ease;border:1px solid transparent;cursor:pointer;font-family:inherit}
+.btn:hover{transform:translateY(-2px)}
+.btn-p{background:linear-gradient(90deg,var(--a1),var(--btn2));color:var(--on);box-shadow:0 10px 30px color-mix(in srgb,var(--a1) 40%,transparent)}
+.btn-o{border-color:var(--border);background:rgba(255,255,255,.04);color:var(--text)}
+.btn svg{width:18px;height:18px}
+:focus-visible{outline:2px solid var(--a2);outline-offset:3px;border-radius:10px}
+
+/* nav */
+header{position:sticky;top:0;z-index:20;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);background:color-mix(in srgb,var(--bg) 70%,transparent);border-bottom:1px solid var(--border)}
+.nav{display:flex;align-items:center;justify-content:space-between;height:64px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px}
+.brand svg{width:34px;height:34px;border-radius:10px}
+.links{display:flex;gap:26px;font-size:14px;color:var(--soft)}
+.links a:hover{color:var(--text)}
+@media(max-width:760px){.links{display:none}}
+
+/* hero */
+.hero{display:grid;grid-template-columns:1.1fr .9fr;gap:40px;align-items:center;padding:72px 22px 56px}
+.hero h1{font-size:clamp(38px,6vw,64px);line-height:1.05;letter-spacing:-.02em;font-weight:700}
+.hero p.lead{font-size:18px;color:var(--soft);margin:20px 0 30px;max-width:540px}
+.pill{display:inline-flex;align-items:center;gap:8px;font-size:13px;padding:6px 12px;border-radius:999px;background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok);margin-bottom:22px;font-weight:500}
+.ctas{display:flex;gap:12px;flex-wrap:wrap}
+.note{font-size:13px;color:var(--muted);margin-top:16px}
+@media(max-width:900px){.hero{grid-template-columns:1fr;padding-top:44px}.phone{margin:0 auto}}
+
+/* hero phones */
+.duo{position:relative;width:min(520px,100%);height:600px;justify-self:center}
+.ph{position:absolute;margin:0;width:262px;cursor:zoom-in}
+.ph img{display:block;width:100%;height:auto;border-radius:34px;border:6px solid #0B0E15;outline:1px solid var(--border);box-shadow:0 40px 90px rgba(0,0,0,.55)}
+.ph-back{left:0;top:30px;transform:rotate(-5deg);opacity:.92}
+.ph-front{right:0;top:0;transform:rotate(3deg);z-index:1}
+.ph-front img{box-shadow:0 40px 90px rgba(0,0,0,.6),0 0 80px color-mix(in srgb,var(--a1) 28%,transparent)}
+.ph figcaption{position:absolute;left:50%;bottom:-16px;transform:translateX(-50%);display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;padding:6px 14px;border-radius:999px;background:rgba(7,10,16,.85);border:1px solid var(--border);white-space:nowrap}
+.ph .dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.ph .dot.live{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+@media(max-width:900px){.duo{height:auto;display:flex;gap:14px;justify-content:center;padding-bottom:24px}.ph{position:relative;width:46%;left:auto;right:auto;top:auto}}
+
+/* phone */
+.phone{width:310px;border-radius:40px;padding:12px;background:#0B0E15;border:1px solid var(--border);box-shadow:0 40px 90px rgba(0,0,0,.55),0 0 80px color-mix(in srgb,var(--a1) 22%,transparent);justify-self:center}
+.screen{border-radius:30px;padding:16px 14px 14px;background:radial-gradient(130% 55% at 100% 0%,color-mix(in srgb,var(--a1) 38%,transparent),transparent 60%),#070A10;font-size:12px}
+.row{display:flex;align-items:center;justify-content:space-between}
+.avatar{width:38px;height:38px;border-radius:50%;padding:2px;background:linear-gradient(135deg,var(--a1),var(--a2) 55%,var(--a3))}
+.avatar span{display:flex;width:100%;height:100%;border-radius:50%;background:#0D111A;align-items:center;justify-content:center;font-weight:600;font-size:14px}
+.cells{display:flex;gap:4px;flex:1}.cells i{flex:1;height:7px;border-radius:4px;background:var(--track)}
+.cells i.on{background:var(--ok);box-shadow:0 0 8px color-mix(in srgb,var(--ok) 60%,transparent)}
+.chip{padding:8px 4px;border-radius:14px;text-align:center}
+.tabs{display:flex;justify-content:space-around;margin-top:10px;padding:8px 2px;border-radius:20px;font-size:9.5px;color:var(--muted)}
+.tabs .on{color:var(--a2);font-weight:600}
+
+/* sections */
+section{padding:72px 0}
+.sh{max-width:680px;margin-bottom:38px}
+.sh h2{font-size:clamp(28px,4vw,40px);line-height:1.15;letter-spacing:-.01em;margin:8px 0 12px}
+.sh p{color:var(--soft);font-size:17px}
+
+/* why */
+.why{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.why .card{padding:28px}
+.why h3{font-size:19px;margin-bottom:10px}
+.why p{color:var(--soft)}
+.quote{font-size:clamp(20px,2.4vw,26px);line-height:1.45;font-weight:500}
+@media(max-width:820px){.why{grid-template-columns:1fr}}
+
+/* features */
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.feat{padding:24px}
+.feat .ic{width:46px;height:46px;border-radius:14px;display:flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--a1) 18%,transparent);color:var(--a2);margin-bottom:16px;box-shadow:0 0 22px color-mix(in srgb,var(--a2) 18%,transparent)}
+.feat .ic svg{width:24px;height:24px}
+.feat h3{font-size:17px;margin-bottom:6px}
+.feat p{color:var(--soft);font-size:14.5px}
+@media(max-width:960px){.grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:620px){.grid{grid-template-columns:1fr}}
+
+/* compare */
+.compare{overflow:hidden}
+.compare table{width:100%;border-collapse:collapse;font-size:15px}
+.compare th,.compare td{padding:16px 20px;text-align:left;vertical-align:top;border-top:1px solid var(--border)}
+.compare thead th{border-top:none;font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);font-weight:600}
+.compare thead th.us{color:var(--a2)}
+.compare td:first-child{color:var(--muted);width:24%}
+.compare td.us{color:var(--text);font-weight:500}
+.compare td.them{color:var(--soft)}
+.small{font-size:13px;color:var(--muted);margin-top:14px}
+@media(max-width:620px){.compare th,.compare td{padding:12px 12px;font-size:13.5px}}
+
+/* real-life photos */
+.real{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start}
+.real figure{margin:0;cursor:zoom-in}
+.real img{width:100%;display:block;border-radius:22px;border:1px solid var(--border);box-shadow:0 24px 50px rgba(0,0,0,.45);aspect-ratio:5/4;object-fit:cover}
+.real figcaption{margin:12px 4px 0}
+.real figcaption b{display:block;font-size:15px}
+.real figcaption span{display:block;font-size:13px;color:var(--muted);line-height:1.45}
+@media(max-width:820px){.real{grid-template-columns:1fr}}
+
+/* share spotlight */
+.spot{display:grid;grid-template-columns:1.05fr .95fr;gap:36px;align-items:center;padding:34px}
+.spot h2{font-size:clamp(26px,3.6vw,36px);line-height:1.15;margin:8px 0 12px}
+.spot p{color:var(--soft);font-size:16px}
+.spot ul{list-style:none;margin:18px 0 0;padding:0;display:grid;gap:10px}
+.spot li{color:var(--soft);font-size:14.5px;padding-left:22px;position:relative}
+.spot li::before{content:"";position:absolute;left:0;top:7px;width:10px;height:10px;border-radius:50%;background:linear-gradient(135deg,var(--a1),var(--a2))}
+.spot li b{color:var(--text)}
+.spot figure{margin:0;cursor:zoom-in}
+.spot figure img{width:100%;display:block;border-radius:24px;border:1px solid var(--border);box-shadow:0 24px 50px rgba(0,0,0,.45)}
+.spot-pics{position:relative;max-width:420px;margin:0 auto;padding-bottom:40px}
+.spot-pics .story{width:78%}
+.spot-pics .card-pic{position:absolute;right:0;bottom:0;width:52%}
+.spot-pics .card-pic img{border-radius:18px}
+@media(max-width:820px){.spot{grid-template-columns:1fr;padding:24px}}
+
+/* screenshots */
+.shots{display:flex;align-items:flex-start;gap:18px;overflow-x:auto;scroll-snap-type:x mandatory;padding:6px 22px 18px;margin:0 -22px;scrollbar-width:thin}
+.shot{flex:none;width:232px;scroll-snap-align:start;background:none;border:none;color:inherit;font:inherit;text-align:left;cursor:zoom-in;padding:0}
+.shot .frame{position:relative;aspect-ratio:9/19.5;border-radius:30px;overflow:hidden;border:1px solid var(--border);background:#0B0E15;box-shadow:0 24px 50px rgba(0,0,0,.45);transition:transform .2s ease}
+.shot:hover .frame{transform:translateY(-4px)}
+.shot img{width:100%;height:100%;object-fit:cover;object-position:top;display:block}
+.shot .more{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);font-size:11px;padding:4px 10px;border-radius:999px;background:rgba(7,10,16,.8);border:1px solid var(--border);color:var(--soft);white-space:nowrap}
+.shot b{display:block;margin:12px 4px 2px;font-size:15px}
+.shot span.d{display:block;margin:0 4px;font-size:13px;color:var(--muted);line-height:1.45}
+.lightbox{position:fixed;inset:0;z-index:50;background:rgba(3,5,9,.86);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);display:none;overflow-y:auto;padding:28px 16px}
+.lightbox.open{display:block}
+.lightbox img{display:block;width:min(420px,100%);margin:0 auto;border-radius:24px;border:1px solid var(--border)}
+.lightbox p{text-align:center;color:var(--soft);font-size:14px;margin:14px auto 40px;max-width:420px}
+.lightbox button{position:fixed;top:16px;right:16px;width:44px;height:44px;border-radius:50%;border:1px solid var(--border);background:rgba(255,255,255,.08);color:var(--text);font-size:22px;cursor:pointer}
+
+/* models + steps */
+.two{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.models{padding:26px}
+.models ul{list-style:none;display:grid;grid-template-columns:1fr 1fr;gap:10px 18px;margin-top:14px}
+.models li{display:flex;gap:10px;align-items:center;font-size:15px}
+.models li::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--a2);box-shadow:0 0 8px var(--a2);flex:none}
+.steps{padding:26px;counter-reset:s}
+.steps ol{list-style:none;margin-top:14px;display:grid;gap:14px}
+.steps li{counter-increment:s;display:flex;gap:14px;font-size:15px;color:var(--soft)}
+.steps li::before{content:counter(s);flex:none;width:28px;height:28px;border-radius:50%;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-family:Rajdhani,sans-serif;font-weight:700;color:var(--text)}
+.steps b{color:var(--text);font-weight:600}
+@media(max-width:820px){.two{grid-template-columns:1fr}}
+
+/* accents */
+.accents{display:flex;gap:12px;flex-wrap:wrap;margin-top:18px}
+.sw{width:40px;height:40px;border-radius:50%;cursor:pointer;border:none;position:relative;transition:transform .15s}
+.sw:hover{transform:scale(1.08)}
+.sw[aria-pressed=true]{outline:2px solid var(--text);outline-offset:3px}
+
+/* support */
+.support{padding:38px;display:grid;grid-template-columns:1.2fr .8fr;gap:30px;align-items:center;position:relative;overflow:hidden}
+.support::after{content:"";position:absolute;width:420px;height:420px;right:-140px;top:-160px;border-radius:50%;background:radial-gradient(circle,color-mix(in srgb,var(--a3) 30%,transparent),transparent 65%);pointer-events:none}
+.upi{padding:22px;border-radius:20px;background:rgba(0,0,0,.25);border:1px solid var(--border);position:relative;z-index:1}
+.upi .id{font-size:20px;font-weight:600;word-break:break-all;margin:6px 0 16px}
+.upi .btns{display:flex;gap:10px;flex-wrap:wrap}
+.toast{font-size:13px;color:var(--ok);margin-top:10px;min-height:20px}
+@media(max-width:820px){.support{grid-template-columns:1fr;padding:26px}}
+
+footer{padding:40px 0 60px;color:var(--muted);font-size:14px;border-top:1px solid var(--border);margin-top:40px}
+footer .row{flex-wrap:wrap;gap:12px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<div class="aurora" aria-hidden="true"></div>
+
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#top" aria-label="Zuki Nav home">
+      <svg viewBox="0 0 108 108" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="0"><stop offset="0" style="stop-color:var(--a1)"/><stop offset=".6" style="stop-color:var(--a2)"/><stop offset="1" style="stop-color:var(--a3)"/></linearGradient></defs><rect width="108" height="108" fill="#0B1020"/><path d="M28 78A33 33 0 1 1 80 78" fill="none" stroke="url(#lg)" stroke-width="9" stroke-linecap="round"/><path d="M54 68V38M43 49l11-11 11 11" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Zuki Nav
+    </a>
+    <nav class="links" aria-label="Sections">
+      <a href="#why">Why</a><a href="#features">Features</a><a href="#real">On The Bike</a><a href="#share">Share</a><a href="#screens">Screenshots</a><a href="#compare">Compare</a><a href="#start">Get Started</a><a href="#support">Support</a>
+    </nav>
+    <a class="btn btn-o" href="https://github.com/th4rv4/Zuki_Nav" style="padding:9px 16px;font-size:14px">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.6 22.4c.6.1.8-.3.8-.6v-2c-3.2.7-3.9-1.4-3.9-1.4-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.7 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.8.8 1.2 1.9 1.2 3.1 0 4.4-2.7 5.4-5.3 5.7.4.4.8 1.1.8 2.2v3.2c0 .3.2.7.8.6A11.5 11.5 0 0 0 12 .5z"/></svg>
+      GitHub
+    </a>
+  </div>
+</header>
+
+<main id="top">
+  <div class="wrap hero">
+    <div>
+      <span class="pill">● Free · Open source · Made for Indian Ride Connect bikes</span>
+      <h1>Google Maps,<br>on your <span class="grad">Suzuki dash.</span></h1>
+      <p class="lead">Zuki Nav sends Google Maps turn-by-turn directions to the Suzuki Ride Connect console over Bluetooth, and tracks your trips, mileage and range while you ride.</p>
+      <div class="ctas">
+        <a class="btn btn-p" href="https://github.com/th4rv4/Zuki_Nav/releases/latest">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 19h14"/></svg>
+          Download The APK
+        </a>
+        <a class="btn btn-o" href="#features">See What It Does</a>
+      </div>
+      <p class="note">Android 10 and up · Unofficial, not affiliated with Suzuki</p>
+    </div>
+
+    <div class="duo">
+      <figure class="ph ph-back shot-open" data-src="screens/hero-parked.webp" data-cap="Bike parked: the last readings, range left and where you parked, with directions back.">
+        <img src="screens/hero-parked.webp" alt="Zuki Nav Ride tab with the bike parked: Parked spot, about 267 km of range, ODO 3,352 km and this month's 33 km over 3 rides" width="720" height="1600">
+        <figcaption><span class="dot"></span>Parked</figcaption>
+      </figure>
+      <figure class="ph ph-front shot-open" data-src="screens/hero-riding.webp" data-cap="Riding: the next Google Maps turn, speed, fuel, engine temperature, ETA and the ride so far.">
+        <img src="screens/hero-riding.webp" alt="Zuki Nav Ride tab while riding: turn right in 350 m, 62 km/h, about 255 km of range, engine 84 °C, ETA 6:42 PM with 18.4 km left" width="720" height="1599">
+        <figcaption><span class="dot live"></span>Riding</figcaption>
+      </figure>
+    </div>
+  </div>
+
+  <section id="why">
+    <div class="wrap">
+      <div class="sh"><span class="cap">Why It Exists</span><h2>The dash was great. The maps weren't my choice.</h2></div>
+      <div class="why">
+        <div class="card">
+          <p class="quote">Suzuki Ride Connect only puts directions on the dash when you navigate inside Suzuki's own app, with Mappls maps. I plan every ride in <span class="grad">Google Maps</span>: my saved places, its traffic, its routes.</p>
+        </div>
+        <div class="card">
+          <h3>So I built the bridge.</h3>
+          <p>Zuki Nav reads the directions Google Maps already shows on your phone and sends them to the console in the dash's own Bluetooth language: arrow, distance, ETA and distance left. Then it kept growing from real rides on a Gixxer SF 250: trips, fuel range, call and WhatsApp alerts, and a proper live dash panel in the app.</p>
+          <p style="margin-top:12px">It's free, open source, and built by a rider for riders.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <div class="sh"><span class="cap">Features</span><h2>Everything the dash can show, from the apps you already use.</h2>
+        <p>Start a route in Google Maps and ride. Zuki Nav does the rest in the background.</p></div>
+      <div class="grid">
+        <div class="card feat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 20v-7a4 4 0 0 1 4-4h8M14 5l4 4-4 4"/></svg></div>
+          <h3>Google Maps Turn-By-Turn</h3><p>The turn arrow, distance to the turn, ETA and distance left on the dash, five times a second. Roundabouts and U-turns follow your traffic side.</p></div>
+        <div class="card feat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 16a8 8 0 1 1 16 0"/><path d="M12 16l4-5"/></svg></div>
+          <h3>Live Dash Panel</h3><p>Speed gauge, next turn, fuel cells, ODO and both trip meters on your phone, live from the bike. The last readings stay when the ignition is off.</p></div>
+        <div class="card feat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V6a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v14M3 20h12M4 11h10M14 9h2a2 2 0 0 1 2 2v5a1.5 1.5 0 0 0 3 0V8l-3-3"/></svg></div>
+          <h3>Mileage And Range</h3><p>Spots refills when the fuel bars go up, works out km/l and cost per km from full tank to full tank, and learns km per bar to show how far you can still go.</p></div>
+        <div class="card feat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2"/><circle cx="18" cy="6" r="2"/><path d="M8 18h7a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h7"/></svg></div>
+          <h3>Every Ride Saved</h3><p>Ignition on to ignition off: distance, moving time, average and top speed, and where you started and ended. Star, rename or share any ride.</p></div>
+        <div class="card feat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19c3-1 3-6 6-7s4 3 7 1 2-6 3-8"/><circle cx="4" cy="19" r="1.5"/><circle cx="20" cy="5" r="1.5"/></svg></div>
+          <h3>Share Your Ride</h3><p>Turn any ride into a Strava-style route doodle with your distance, speeds and engine temperature, on a see-through, dark or light background.</p></div>
+        <div class="card feat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l2 5-3 2a11 11 0 0 0 5 5l2-3 5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg></div>
+          <h3>Call And Message Alerts</h3><p>Phone and WhatsApp calls with the caller's name, new WhatsApp and SMS messages, and an option to skip bank, OTP and promo SMS.</p></div>
+        <div class="card feat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 11V7a2 2 0 0 1 4 0v4M11 9a2 2 0 0 1 4 0v3M15 11a2 2 0 0 1 4 0v4a6 6 0 0 1-12 0v-3"/></svg></div>
+          <h3>Your Welcome</h3><p>The dash greets you by name when it connects, with an optional spinning-arrow startup animation and a short greeting of your own.</p></div>
+        <div class="card feat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 9.5v1M12 7v1M16 9.5v1"/></svg></div>
+          <h3>Make It Yours</h3><p>Dark, Light and true-black AMOLED themes, eight accent colours or your wallpaper's colours, and a rider avatar.</p></div>
+        <div class="card feat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/></svg></div>
+          <h3>Just Works</h3><p>Connects on its own when the ignition turns on, saves battery while the bike is parked, and updates itself from GitHub releases.</p></div>
+      </div>
+      <div class="card" style="margin-top:16px;padding:22px 24px">
+        <div class="row" style="flex-wrap:wrap;gap:12px"><div><h3 style="font-size:17px">Try the accents</h3><p style="color:var(--soft);font-size:14.5px">The same colours the app uses. Tap one to repaint this page.</p></div></div>
+        <div class="accents" id="accents" role="group" aria-label="Accent colours"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="real">
+    <div class="wrap">
+      <div class="sh"><span class="cap">On The Bike</span><h2>Not a mockup. This is the dash.</h2>
+        <p>From a Gixxer SF 250 running Zuki Nav. Tap one to see it bigger.</p></div>
+      <div class="real">
+        <figure class="shot-open" data-src="screens/real-message.webp" data-cap="A new SMS on the dash's message screen, with the sender's name.">
+          <img src="screens/real-message.webp" alt="A new SMS shown on the dash's message screen" loading="lazy" width="900">
+          <figcaption><b>Messages on the dash</b><span>Who's calling or texting, without taking the phone out.</span></figcaption>
+        </figure>
+        <figure class="shot-open" data-src="screens/real-widget.webp" data-cap="The home screen widget: range left, fuel bars and ODO, as a square on any grid.">
+          <img src="screens/real-widget.webp" alt="The square Zuki Nav widget on a home screen, showing 267 km of range, fuel bars and ODO" loading="lazy" width="900">
+          <figcaption><b>Range at a glance</b><span>A square widget with the range left, fuel bars and ODO, and whether the bike is connected.</span></figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="share">
+    <div class="wrap">
+      <div class="card spot">
+        <div>
+          <span class="cap">Share Your Ride</span>
+          <h2>Every ride, ready to post.</h2>
+          <p>Each ride's route becomes a Strava-style map doodle with your numbers on it. Lay it over a photo from the ride and post it as your story, in one tap.</p>
+          <ul>
+            <li><b>Transparent</b> to drop over your own photo or story, or <b>Dark</b> and <b>Light</b> on their own.</li>
+            <li>The line in your accent colour, <b>coloured by speed</b>, or plain white.</li>
+            <li>Pick the stats: distance, time, average and top speed, max engine temperature, and the trip name.</li>
+            <li><b>Share</b> to Instagram or WhatsApp, or <b>Save</b> to your gallery. Your picks are remembered.</li>
+          </ul>
+        </div>
+        <div class="spot-pics">
+          <figure class="shot-open story" data-src="screens/share-story.webp" data-cap="A ride's route doodle on a transparent background, over a photo from the ride.">
+            <img src="screens/share-story.webp" alt="A ride's route doodle with distance, speeds and engine temperature, laid over a photo of a Gixxer SF 250 in the hills" loading="lazy" width="720">
+          </figure>
+          <figure class="shot-open card-pic" data-src="screens/share.webp" data-cap="Share Image: Pick the background, line and stats, then share or save.">
+            <img src="screens/share-card.webp" alt="The Share Image preview: a route coloured by speed with the ride's stats" loading="lazy" width="720">
+          </figure>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="screens">
+    <div class="wrap">
+      <div class="sh"><span class="cap">Screenshots</span><h2>Real rides, real screens.</h2>
+        <p>Straight from a phone connected to a Gixxer SF 250. Every number here came from the bike's own dash. Tap a screen to see all of it.</p></div>
+      <div class="shots">
+        <button class="shot" type="button" data-src="screens/ride.webp" data-cap="Ride: A live copy of the dash, range left and where you parked.">
+          <div class="frame"><img src="screens/ride.webp" alt="Zuki Nav Ride screen" loading="lazy" width="720"></div>
+          <b>Ride</b><span class="d">A live copy of the dash, range left and where you parked.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/trips.webp" data-cap="Trips: Every ride saved from ignition on to off, with this month at the top.">
+          <div class="frame"><img src="screens/trips.webp" alt="Zuki Nav Trips screen" loading="lazy" width="720"><span class="more">Tap to see it all</span></div>
+          <b>Trips</b><span class="d">Every ride saved from ignition on to off, with this month at the top.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/trip.webp" data-cap="A Trip: The route coloured by speed or engine temperature, plus all the numbers.">
+          <div class="frame"><img src="screens/trip.webp" alt="Zuki Nav A Trip screen" loading="lazy" width="720"><span class="more">Tap to see it all</span></div>
+          <b>A Trip</b><span class="d">The route coloured by speed or engine temperature, plus all the numbers.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/share.webp" data-cap="Share Image: A Strava-style route doodle with your stats, to share or save.">
+          <div class="frame"><img src="screens/share.webp" alt="Zuki Nav Share Image screen" loading="lazy" width="720"><span class="more">Tap to see it all</span></div>
+          <b>Share Image</b><span class="d">A Strava-style route doodle with your stats, to share or save.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/fuel.webp" data-cap="Fuel: Range that learns your bike, bar by bar, with mileage and cost per km.">
+          <div class="frame"><img src="screens/fuel.webp" alt="Zuki Nav Fuel screen" loading="lazy" width="720"><span class="more">Tap to see it all</span></div>
+          <b>Fuel</b><span class="d">Range that learns your bike, bar by bar, with mileage and cost per km.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/thermals.webp" data-cap="Thermals: Engine temperature from the dash, the last 30 minutes and each ride's peak.">
+          <div class="frame"><img src="screens/thermals.webp" alt="Zuki Nav Thermals screen" loading="lazy" width="720"><span class="more">Tap to see it all</span></div>
+          <b>Thermals</b><span class="d">Engine temperature from the dash, the last 30 minutes and each ride's peak.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/service.webp" data-cap="Service: Chain and service reminders from the ODO, and your papers with expiry dates.">
+          <div class="frame"><img src="screens/service.webp" alt="Zuki Nav Service screen" loading="lazy" width="720"><span class="more">Tap to see it all</span></div>
+          <b>Service</b><span class="d">Chain and service reminders from the ODO, and your papers with expiry dates.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/dash.webp" data-cap="Dash: Speed alert, startup animation and your own greeting on the dash.">
+          <div class="frame"><img src="screens/dash.webp" alt="Zuki Nav Dash screen" loading="lazy" width="720"></div>
+          <b>Dash</b><span class="d">Speed alert, startup animation and your own greeting on the dash.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/calls.webp" data-cap="Calls: Call alerts on the dash, and unknown callers declined if you want.">
+          <div class="frame"><img src="screens/calls.webp" alt="Zuki Nav Calls screen" loading="lazy" width="720"></div>
+          <b>Calls</b><span class="d">Call alerts on the dash, and unknown callers declined if you want.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/messages.webp" data-cap="Messages: WhatsApp and SMS on the dash, without the bank and OTP noise.">
+          <div class="frame"><img src="screens/messages.webp" alt="Zuki Nav Messages screen" loading="lazy" width="720"></div>
+          <b>Messages</b><span class="d">WhatsApp and SMS on the dash, without the bank and OTP noise.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/appearance.webp" data-cap="Appearance: System, Light, Dark or AMOLED, with nine accents.">
+          <div class="frame"><img src="screens/appearance.webp" alt="Zuki Nav Appearance screen" loading="lazy" width="720"></div>
+          <b>Appearance</b><span class="d">System, Light, Dark or AMOLED, with nine accents.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/backup.webp" data-cap="Backup: A fresh backup after every ride, to Google Drive or your phone.">
+          <div class="frame"><img src="screens/backup.webp" alt="Zuki Nav Backup screen" loading="lazy" width="720"></div>
+          <b>Backup</b><span class="d">A fresh backup after every ride, to Google Drive or your phone.</span>
+        </button>
+        <button class="shot" type="button" data-src="screens/updates.webp" data-cap="Updates: New versions found and installed from inside the app.">
+          <div class="frame"><img src="screens/updates.webp" alt="Zuki Nav Updates screen" loading="lazy" width="720"></div>
+          <b>Updates</b><span class="d">New versions found and installed from inside the app.</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <section id="compare">
+    <div class="wrap">
+      <div class="sh"><span class="cap">How It's Different</span><h2>Zuki Nav and Suzuki Ride Connect</h2>
+        <p>Both talk to the same dash over Bluetooth. The difference is where your directions come from, and what's built around them.</p></div>
+      <div class="card compare">
+        <table>
+          <thead><tr><th scope="col"></th><th scope="col" class="us">Zuki Nav</th><th scope="col">Suzuki Ride Connect</th></tr></thead>
+          <tbody>
+            <tr><td>Directions</td><td class="us">Google Maps, the app you already plan rides in</td><td class="them">Mappls, inside Suzuki's app</td></tr>
+            <tr><td>Starting a route</td><td class="us">Any way you open Google Maps: saved places, a shared link, voice</td><td class="them">Search and navigate in Suzuki's app</td></tr>
+            <tr><td>Look</td><td class="us">Dark, Light, AMOLED, accents and wallpaper colours</td><td class="them">Suzuki's design</td></tr>
+            <tr><td>Source code</td><td class="us">Open source, MIT licence</td><td class="them">Closed</td></tr>
+            <tr><td>Price</td><td class="us">Free</td><td class="them">Free</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="small">The dash talks to one app at a time, so close Ride Connect while you use Zuki Nav. Zuki Nav is a community project, not a Suzuki product.</p>
+    </div>
+  </section>
+
+  <section id="start">
+    <div class="wrap">
+      <div class="sh"><span class="cap">Get Started</span><h2>On the road in five minutes.</h2></div>
+      <div class="two">
+        <div class="card models">
+          <h3>Works with Ride Connect bikes sold in India</h3>
+          <ul>
+            <li>Gixxer / Gixxer SF</li><li>Gixxer 250 / SF 250</li><li>V-Strom SX</li><li>Access 125</li>
+            <li>Access TFT Edition</li><li>e-ACCESS</li><li>Burgman Street</li><li>Burgman Street EX</li>
+            <li>Burgman Street TFT</li><li>Avenis</li>
+          </ul>
+          <p class="small">Tested on the author's Gixxer SF 250. Reports from other models are welcome on GitHub.</p>
+        </div>
+        <div class="card steps">
+          <h3>Setup</h3>
+          <ol>
+            <li><span><b>Download the APK</b> from the latest release and install it.</span></li>
+            <li><span><b>Grant</b> Nearby Devices and Notification Access when Setup asks.</span></li>
+            <li><span><b>Close Suzuki Ride Connect</b>, turn the ignition on and tap your bike to pair.</span></li>
+            <li><span><b>Start a route in Google Maps</b> and ride. The arrows appear on the dash.</span></li>
+          </ol>
+          <div style="margin-top:20px"><a class="btn btn-p" href="https://github.com/th4rv4/Zuki_Nav/releases/latest">Get The Latest Release</a></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="support">
+    <div class="wrap">
+      <div class="card support">
+        <div style="position:relative;z-index:1">
+          <span class="cap">Support The Developer</span>
+          <h2 style="font-size:clamp(26px,3.6vw,36px);line-height:1.2;margin:10px 0 12px">Zuki Nav is free, and always will be.</h2>
+          <p style="color:var(--soft)">It's built in spare time, on real rides. If it made your trips better, a small UPI tip helps keep it going: new features, more bikes tested, faster fixes. Stars and bug reports on GitHub help just as much.</p>
+        </div>
+        <div class="upi">
+          <div class="cap">UPI ID</div>
+          <div class="id" id="upi">atharvaagnihotri@upi</div>
+          <div class="btns">
+            <a class="btn btn-p" href="upi://pay?pa=atharvaagnihotri@upi&amp;pn=Zuki%20Nav&amp;cu=INR&amp;tn=Support%20Zuki%20Nav">Pay With UPI</a>
+            <button class="btn btn-o" type="button" id="copy">Copy UPI ID</button>
+          </div>
+          <div class="toast" id="toast" role="status" aria-live="polite"></div>
+          <p class="small" style="margin-top:4px">Pay With UPI opens GPay, PhonePe, Paytm or any UPI app on your phone.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot">
+  <button type="button" id="lb-close" aria-label="Close">×</button>
+  <img id="lb-img" alt="">
+  <p id="lb-cap"></p>
+</div>
+
+<footer>
+  <div class="wrap row">
+    <span>Zuki Nav · Unofficial, not affiliated with Suzuki · MIT licence</span>
+    <span><a href="https://github.com/th4rv4/Zuki_Nav">GitHub</a> · <a href="https://github.com/th4rv4/Zuki_Nav/releases">Releases</a> · <a href="https://github.com/th4rv4/Zuki_Nav/issues">Report A Bug</a></span>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var presets = [
+    ['Aurora', '#2D6BFF', '#7FE0FF', '#FF4F8B', '#fff'],
+    ['Ember', '#FF3D2E', '#FF8A3D', '#FFC24A', '#fff'],
+    ['Viridian', '#00A884', '#3DE0B5', '#B6F36A', '#fff'],
+    ['Ultraviolet', '#6B3DFF', '#B06BFF', '#FF5AC8', '#fff'],
+    ['Solar', '#FF9F1C', '#FFD23F', '#FFF3B0', '#1E1400'],
+    ['Glacier', '#5AA9FF', '#BDE6FF', '#FFFFFF', '#0A1A2E'],
+    ['Sakura', '#FF5C8A', '#FFA3C1', '#FFE0EB', '#2A0614'],
+    ['Graphite', '#7C8496', '#C9CFDA', '#FFFFFF', '#0B0D12']
+  ];
+  function mix(a, b, t) {
+    var p = function (h, i) { return parseInt(h.slice(1 + i * 2, 3 + i * 2), 16); };
+    var out = '#';
+    for (var i = 0; i < 3; i++) out += ('0' + Math.round(p(a, i) + (p(b, i) - p(a, i)) * t).toString(16)).slice(-2);
+    return out;
+  }
+  var root = document.documentElement.style;
+  var box = document.getElementById('accents');
+  function apply(i) {
+    var p = presets[i];
+    root.setProperty('--a1', p[1]); root.setProperty('--a2', p[2]); root.setProperty('--a3', p[3]);
+    root.setProperty('--btn2', mix(p[1], p[3], 0.45)); root.setProperty('--on', p[4]);
+    Array.prototype.forEach.call(box.children, function (b, j) { b.setAttribute('aria-pressed', j === i ? 'true' : 'false'); });
+    try { localStorage.setItem('zuki-accent', String(i)); } catch (e) {}
+  }
+  presets.forEach(function (p, i) {
+    var b = document.createElement('button');
+    b.className = 'sw'; b.type = 'button'; b.title = p[0]; b.setAttribute('aria-label', p[0] + ' accent');
+    b.style.background = 'linear-gradient(135deg,' + p[1] + ',' + p[2] + ' 55%,' + p[3] + ')';
+    b.style.boxShadow = '0 0 14px ' + p[1] + '66';
+    b.addEventListener('click', function () { apply(i); });
+    box.appendChild(b);
+  });
+  var saved = 0;
+  try { saved = parseInt(localStorage.getItem('zuki-accent') || '0', 10) || 0; } catch (e) {}
+  apply(saved < presets.length ? saved : 0);
+
+  var lb = document.getElementById('lightbox'), lbImg = document.getElementById('lb-img'), lbCap = document.getElementById('lb-cap');
+  function closeLb() { lb.classList.remove('open'); document.body.style.overflow = ''; }
+  Array.prototype.forEach.call(document.querySelectorAll('.shot, .shot-open'), function (b) {
+    b.addEventListener('click', function () {
+      lbImg.src = b.getAttribute('data-src'); lbImg.alt = b.getAttribute('data-cap');
+      lbCap.textContent = b.getAttribute('data-cap');
+      lb.classList.add('open'); lb.scrollTop = 0; document.body.style.overflow = 'hidden';
+      document.getElementById('lb-close').focus();
+    });
+  });
+  document.getElementById('lb-close').addEventListener('click', closeLb);
+  lb.addEventListener('click', function (e) { if (e.target === lb) closeLb(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && lb.classList.contains('open')) closeLb(); });
+
+  var toast = document.getElementById('toast');
+  document.getElementById('copy').addEventListener('click', function () {
+    var id = document.getElementById('upi').textContent.trim();
+    var done = function () { toast.textContent = 'Copied ' + id; };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(id).then(done, function () { toast.textContent = 'Copy failed. Long-press the ID to copy it.'; });
+    } else {
+      var r = document.createRange(); r.selectNodeContents(document.getElementById('upi'));
+      var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+      try { document.execCommand('copy'); done(); } catch (e) { toast.textContent = 'Long-press the ID to copy it.'; }
+    }
+  });
+})();
+</script>
+</body>
+</html>

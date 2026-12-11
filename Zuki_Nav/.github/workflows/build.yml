@@ -1,0 +1,144 @@
+name: Build
+
+# Builds only when a version tag is pushed (e.g. v0.2.0) or when started by
+# hand from the Actions tab. Ordinary commits and pushes do not trigger it.
+# A tag push also publishes a GitHub Release with the APK and the list of
+# commits since the previous tag.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history and tags, so the release notes can list commits
+          # since the previous tag.
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # The runner image ships the Android SDK with ANDROID_HOME set. The
+      # action's default package list includes the long-removed 'tools'
+      # package, which current sdkmanager rejects, so list what we need.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-36
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # With the RELEASE_KEYSTORE_BASE64 secret set, builds a release APK
+      # signed with the private release key. Without it, the debug APK as
+      # before (signed with the public debug key in the repo).
+      - name: Unit tests and APK
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          mkdir -p dist
+          VERSION_ARGS="-PappVersionName=${{ steps.version.outputs.name }} -PappVersionCode=${{ github.run_number }}"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export RELEASE_STORE_FILE="$RUNNER_TEMP/release.jks"
+            ./gradlew --no-daemon :app:testReleaseUnitTest :app:assembleRelease $VERSION_ARGS
+            cp app/build/outputs/apk/release/app-release.apk "dist/zuki-nav-${{ github.ref_name }}.apk"
+            rm -f "$RUNNER_TEMP/release.jks"
+          else
+            echo "::warning::No release key set: building the debug APK"
+            ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug $VERSION_ARGS
+            cp app/build/outputs/apk/debug/app-debug.apk "dist/zuki-nav-${{ github.ref_name }}.apk"
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: zuki-nav-${{ github.ref_name }}
+          path: dist/*.apk
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ github.ref_name }}
+          path: app/build/reports/tests/
+          if-no-files-found: ignore
+
+      - name: Release notes
+        if: github.ref_type == 'tag'
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PREV="$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || true)"
+          if [ -n "$PREV" ]; then
+            RANGE="${PREV}..${TAG}"
+            HEADER="Changes since ${PREV}"
+          else
+            RANGE="${TAG}"
+            HEADER="Changes"
+          fi
+          # Commits for the test tools (Zuki Sim, Zuki Dash Sim, the test
+          # script) and the release notes themselves go in their own
+          # section, as "+" bullets: GitHub shows them, the app's What's
+          # New only reads the "-" ones.
+          TOOLS='^(Zuki Sim|Zuki Dash Sim|Test |Release notes)'
+          git log --no-merges --reverse --pretty=tformat:'%s (%h)' "$RANGE" > commits.txt
+          {
+            echo "## ${HEADER}"
+            echo
+            grep -Ev "$TOOLS" commits.txt | sed 's/^/- /' || true
+            if grep -Eq "$TOOLS" commits.txt; then
+              echo
+              echo "### Test Tools"
+              echo
+              echo "For testing without the bike. Not part of Zuki Nav."
+              echo
+              grep -E "$TOOLS" commits.txt | sed 's/^/+ /'
+            fi
+            if [ -n "$PREV" ]; then
+              echo
+              echo "**Full diff:** ${{ github.server_url }}/${{ github.repository }}/compare/${PREV}...${TAG}"
+            fi
+          } > release-notes.md
+          cat release-notes.md
+
+      # Re-tagging a version: start from a clean release, so the notes and
+      # APK are this build's. (Publishing only updates the files of a release
+      # that's already there, its notes stay as they were.)
+      - name: Remove an earlier release of this version
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            gh release delete "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --yes
+            echo "Removed the earlier ${GITHUB_REF_NAME} release"
+          fi
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Zuki Nav ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: dist/*.apk
