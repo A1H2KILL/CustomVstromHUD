@@ -63,6 +63,11 @@ object SuzukiBlePoller {
         }
     }
 
+    fun start(context: Context) {
+        init(context)
+        startScan(context, autoConnectIfSaved = true)
+    }
+
     fun init(context: Context) {
         appContext = context.applicationContext
         registerIgnitionBackgroundScan(context.applicationContext)
