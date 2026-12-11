@@ -20,7 +20,10 @@ data class TelemetryState(
     val throttlePct: Int? = null,
     val engineLoadPct: Int? = null,
     val batteryVolts: Double? = null,
+    val bleConnected: Boolean = false,
     val obdConnected: Boolean = false,
+    val fuelBars: Int = 0,
+    val odoKm: Long = 0L,
     val dtcCodes: List<String> = emptyList(),
     val dtcStatus: String = "NO SCAN YET",
     val headingDeg: Int = 0,
@@ -77,6 +80,24 @@ object HudData {
         zeroRollDeg = rawRollDeg
         orientationSign = if (rawGx >= 0f) 1f else -1f
         state.update { it.copy(leanAngleDeg = 0) }
+    }
+
+    fun onBleDisconnected() { state.update { it.copy(bleConnected = false) } }
+
+    fun updateClusterBle(bleSpeedKmh: Int, engineTempC: Int, fuelBars: Int, odoKm: Long) {
+        state.update { cur ->
+            val activeSpeed = if (cur.obdConnected) cur.speedKmh else bleSpeedKmh
+            cur.copy(
+                bleConnected = true,
+                speedKmh = activeSpeed,
+                maxSpeedKmh = max(cur.maxSpeedKmh, activeSpeed),
+                speedSource = if (cur.obdConnected) "OBD2" else "CLUSTER BLE",
+                engineTempC = engineTempC,
+                peakTempC = cur.peakTempC?.let { max(it, engineTempC) } ?: engineTempC,
+                fuelBars = fuelBars,
+                odoKm = odoKm
+            )
+        }
     }
 
     fun updateGpsSpeed(kmh: Int) {
