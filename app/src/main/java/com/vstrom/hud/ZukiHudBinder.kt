@@ -75,7 +75,7 @@ object ZukiBleBridge {
         }
     }
 
-    fun onIgnitionDetected(context: Context, device: BluetoothDevice, name: String) {
+    fun onIgnitionDetected(device: BluetoothDevice, name: String) {
         lastDevice = device
         lastName = name
         _state.value = ZukiUiState.Connecting(name)
@@ -90,12 +90,27 @@ object ZukiBleBridge {
             hasReceivedPackets = false
             _state.value = ZukiUiState.Scanning
         }
+
+        // Trigger start() whether SuzukiBlePoller is an object or a field on MainActivity
         try {
-            val cls = SuzukiBlePoller::class.java
-            val inst = cls.getDeclaredField("INSTANCE").get(null)
-            val m = cls.methods.firstOrNull { it.name == "start" && it.parameterTypes.isNotEmpty() && Context::class.java.isAssignableFrom(it.parameterTypes[0]) }
-            if (m != null && m.parameterTypes.size == 1) {
-                m.invoke(inst, activity)
+            val pollerCls = Class.forName("com.vstrom.hud.SuzukiBlePoller")
+            var targetObj: Any? = null
+            try {
+                targetObj = pollerCls.getDeclaredField("INSTANCE").get(null)
+            } catch (_: Exception) {
+                for (f in activity.javaClass.declaredFields) {
+                    if (pollerCls.isAssignableFrom(f.type)) {
+                        f.isAccessible = true
+                        targetObj = f.get(activity)
+                        break
+                    }
+                }
+            }
+            if (targetObj != null) {
+                val startMethod = pollerCls.methods.firstOrNull { m ->
+                    m.name == "start" && m.parameterTypes.size == 1 && Context::class.java.isAssignableFrom(m.parameterTypes[0])
+                }
+                startMethod?.invoke(targetObj, activity)
             }
         } catch (_: Exception) {}
     }

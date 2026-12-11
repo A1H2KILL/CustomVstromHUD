@@ -23,7 +23,7 @@ class BleIgnitionReceiver : BroadcastReceiver() {
         val device = match.device ?: return
         val name = match.scanRecord?.deviceName ?: device.name ?: "SBM010025770"
 
-        ZukiBleBridge.onIgnitionDetected(context.applicationContext, device, name)
+        ZukiBleBridge.onIgnitionDetected(device, name)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
