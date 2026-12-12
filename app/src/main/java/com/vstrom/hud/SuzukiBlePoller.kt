@@ -4,8 +4,10 @@ import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.bluetooth.*
 import android.bluetooth.le.*
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
@@ -43,7 +45,6 @@ object SuzukiBlePoller {
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
     private fun buildSuzukiFrame(cmd: Int, payload: ByteArray): ByteArray {
-        // Standard Suzuki 0xA5 frame: [0xA5, CMD, LEN_HI, LEN_LO, ...PAYLOAD..., CHECKSUM]
         val len = payload.size
         val frame = ByteArray(len + 5)
         frame[0] = 0xA5.toByte()
@@ -86,6 +87,9 @@ object SuzukiBlePoller {
     private var notifyChar: BluetoothGattCharacteristic? = null
     private var activeScanCallback: ScanCallback? = null
     private var discoveredDevice: BluetoothDevice? = null
+    private var pendingBondDevice: BluetoothDevice? = null
+    private var pendingBondName: String = "SBM010025770"
+    private var bondReceiverRegistered = false
     private var appContext: Context? = null
     private var packetsVerified = false
     private var discoveryStarted = false
@@ -114,6 +118,31 @@ object SuzukiBlePoller {
                 enqueueFrame(FRAME_DISPLAY_A531)
                 enqueueFrame(FRAME_HEARTBEAT_A533)
                 mainHandler.postDelayed(this, 3500L)
+            }
+        }
+    }
+
+    private val bondReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+            val dev = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+            val target = pendingBondDevice ?: return
+            if (dev.address != target.address) return
+
+            val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
+            if (bondState == BluetoothDevice.BOND_BONDED) {
+                pendingBondDevice = null
+                mainHandler.postDelayed({
+                    val gatt = bluetoothGatt
+                    if (gatt != null) {
+                        startTelemetryHandshake(gatt)
+                    } else {
+                        openGattInternal(context.applicationContext, dev, pendingBondName)
+                    }
+                }, 400L)
+            } else if (bondState == BluetoothDevice.BOND_NONE) {
+                pendingBondDevice = null
+                _state.value = ClusterBleState.Error("PAIR REJECTED")
             }
         }
     }
@@ -153,12 +182,22 @@ object SuzukiBlePoller {
     }
 
     fun init(context: Context) {
-        appContext = context.applicationContext
+        val appCtx = context.applicationContext
+        appContext = appCtx
+        if (!bondReceiverRegistered) {
+            val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) {
+                appCtx.registerReceiver(bondReceiver, filter, 2)
+            } else {
+                appCtx.registerReceiver(bondReceiver, filter)
+            }
+            bondReceiverRegistered = true
+        }
         if (!hasRequiredPermissions(context)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
         }
-        registerIgnitionBackgroundScan(context.applicationContext)
+        registerIgnitionBackgroundScan(appCtx)
     }
 
     private fun prefs(context: Context): SharedPreferences =
@@ -175,14 +214,15 @@ object SuzukiBlePoller {
     }
 
     fun startScan(context: Context, autoConnectIfSaved: Boolean = true) {
-        appContext = context.applicationContext
-        if (!hasRequiredPermissions(context)) {
+        val appCtx = context.applicationContext
+        init(appCtx)
+        if (!hasRequiredPermissions(appCtx)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
         }
 
         try {
-            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val manager = appCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
             val adapter = manager?.adapter
             if (adapter == null || !adapter.isEnabled) {
                 _state.value = ClusterBleState.Error("BT OFF")
@@ -191,7 +231,8 @@ object SuzukiBlePoller {
 
             if (_state.value is ClusterBleState.Connected || _state.value is ClusterBleState.Connecting) return
 
-            val systemBonded = try {
+            // If already bonded in Android Bluetooth, connect directly without waiting for scan
+            val alreadyBonded = try {
                 adapter.bondedDevices?.firstOrNull {
                     val n = it.name ?: ""
                     n.startsWith("SBM01", ignoreCase = true) || n.startsWith("SUZUKI", ignoreCase = true)
@@ -199,8 +240,10 @@ object SuzukiBlePoller {
             } catch (_: SecurityException) {
                 null
             }
-            if (systemBonded != null) {
-                _state.value = ClusterBleState.Error("UNPAIR IN BT")
+            if (autoConnectIfSaved && alreadyBonded != null) {
+                val bName = alreadyBonded.name ?: "SBM010025770"
+                discoveredDevice = alreadyBonded
+                connectToDevice(appCtx, alreadyBonded, bName)
                 return
             }
 
@@ -209,7 +252,7 @@ object SuzukiBlePoller {
                 return
             }
 
-            stopScan(context)
+            stopScan(appCtx)
 
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
@@ -229,11 +272,11 @@ object SuzukiBlePoller {
                         advName.startsWith("SUZUKI", ignoreCase = true)
                     ) {
                         discoveredDevice = device
-                        stopScan(context)
+                        stopScan(appCtx)
 
-                        val savedMac = getSavedClusterMac(context)
+                        val savedMac = getSavedClusterMac(appCtx)
                         if (autoConnectIfSaved && savedMac != null && savedMac == device.address) {
-                            connectToDevice(context, device, advName)
+                            connectToDevice(appCtx, device, advName)
                         } else {
                             _state.value = ClusterBleState.Available(device, advName, result.rssi)
                         }
@@ -269,7 +312,6 @@ object SuzukiBlePoller {
             is ClusterBleState.Available -> connectToDevice(context, current.device, current.name)
             is ClusterBleState.Connected -> disconnect()
             is ClusterBleState.Connecting -> {
-                // Force reconnect if user taps while stuck in AUTH
                 disconnect()
                 mainHandler.postDelayed({ startScan(context, autoConnectIfSaved = true) }, 300L)
             }
@@ -281,13 +323,18 @@ object SuzukiBlePoller {
         }
     }
 
-    fun connectToDevice(context: Context, device: BluetoothDevice, displayName: String = "SBM01") {
-        appContext = context.applicationContext
-        if (!hasRequiredPermissions(context)) {
+    fun connectToDevice(context: Context, device: BluetoothDevice, displayName: String = "SBM010025770") {
+        val appCtx = context.applicationContext
+        init(appCtx)
+        if (!hasRequiredPermissions(appCtx)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
         }
-        stopScan(context)
+        stopScan(appCtx)
+        openGattInternal(appCtx, device, displayName)
+    }
+
+    private fun openGattInternal(appCtx: Context, device: BluetoothDevice, displayName: String) {
         closeGatt()
         packetsVerified = false
         discoveryStarted = false
@@ -295,9 +342,9 @@ object SuzukiBlePoller {
         _state.value = ClusterBleState.Connecting(displayName)
         try {
             bluetoothGatt = if (Build.VERSION.SDK_INT >= 23) {
-                device.connectGatt(context.applicationContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                device.connectGatt(appCtx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             } else {
-                device.connectGatt(context.applicationContext, false, gattCallback)
+                device.connectGatt(appCtx, false, gattCallback)
             }
         } catch (_: SecurityException) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
@@ -362,15 +409,15 @@ object SuzukiBlePoller {
             if (cccd != null) {
                 cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                 val ok = try { gatt.writeDescriptor(cccd) } catch (_: Exception) { false }
-                if (!ok) startTelemetryHandshake(gatt)
+                if (!ok) beginBondedHandshake(gatt)
             } else {
-                startTelemetryHandshake(gatt)
+                beginBondedHandshake(gatt)
             }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (descriptor.uuid == CCCD_UUID) {
-                startTelemetryHandshake(gatt)
+                beginBondedHandshake(gatt)
             }
         }
 
@@ -380,6 +427,18 @@ object SuzukiBlePoller {
             status: Int
         ) {
             writeInFlight = false
+            if (status == 13 || status == 5 || status == 15) {
+                // Status 13/5/15 = link encryption/bonding required by cluster
+                val dev = gatt.device
+                val name = try { dev.name ?: "SBM01" } catch (_: Exception) { "SBM01" }
+                if (dev.bondState != BluetoothDevice.BOND_BONDED) {
+                    pendingBondDevice = dev
+                    pendingBondName = name
+                    _state.value = ClusterBleState.Connecting("PAIRING " + name)
+                    try { dev.createBond() } catch (_: Exception) {}
+                    return
+                }
+            }
             if (status != BluetoothGatt.GATT_SUCCESS && !packetsVerified) {
                 _state.value = ClusterBleState.Connecting("AUTH W-ERR " + status)
             }
@@ -402,6 +461,19 @@ object SuzukiBlePoller {
                 handleIncomingPacket(gatt, value)
             }
         }
+    }
+
+    private fun beginBondedHandshake(gatt: BluetoothGatt) {
+        val dev = gatt.device
+        val name = try { dev.name ?: "SBM01" } catch (_: Exception) { "SBM01" }
+        if (dev.bondState != BluetoothDevice.BOND_BONDED) {
+            pendingBondDevice = dev
+            pendingBondName = name
+            _state.value = ClusterBleState.Connecting("ACCEPT PAIR " + name)
+            val bonding = try { dev.createBond() } catch (_: Exception) { false }
+            if (bonding) return
+        }
+        startTelemetryHandshake(gatt)
     }
 
     private fun handleIncomingPacket(gatt: BluetoothGatt, packet: ByteArray) {
@@ -441,11 +513,11 @@ object SuzukiBlePoller {
         val nextFrame = writeQueue.poll() ?: return
 
         val props = wChar.properties
-        val useDefaultWrite = (props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
-        wChar.writeType = if (useDefaultWrite) {
-            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        } else {
+        val useNoResp = (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        wChar.writeType = if (useNoResp) {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         }
         wChar.value = nextFrame
 
@@ -454,7 +526,7 @@ object SuzukiBlePoller {
         if (!ok) {
             writeInFlight = false
             _state.value = ClusterBleState.Connecting("AUTH TX RETRY")
-        } else if (!useDefaultWrite) {
+        } else if (useNoResp) {
             mainHandler.postDelayed({
                 writeInFlight = false
                 drainWriteQueue()
