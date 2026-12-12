@@ -4,10 +4,8 @@ import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.bluetooth.*
 import android.bluetooth.le.*
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
@@ -18,6 +16,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
@@ -38,40 +37,18 @@ object SuzukiBlePoller {
     private const val PREFS_NAME = "zuki_cluster_prefs"
     private const val KEY_SAVED_MAC = "saved_cluster_mac"
     private const val KEY_SAVED_NAME = "saved_cluster_name"
+    private const val KEY_FIRST_PAIR_DONE = "first_pair_done"
+
+    private const val FRAME_SIZE = 30
+    private const val START_BYTE: Byte = 0xA5.toByte()
+    private const val END_BYTE: Byte = 0x7F
+    private const val FF_BYTE: Byte = 0xFF.toByte()
+    private const val MAX_REJECTED = 60
 
     val SERVICE_UUID: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
     val CHAR_WRITE_UUID: UUID = UUID.fromString("0000fff1-0000-1000-8000-00805f9b34fb")
     val CHAR_NOTIFY_UUID: UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-
-    private fun buildSuzukiFrame(cmd: Int, payload: ByteArray): ByteArray {
-        val len = payload.size
-        val frame = ByteArray(len + 5)
-        frame[0] = 0xA5.toByte()
-        frame[1] = cmd.toByte()
-        frame[2] = ((len shr 8) and 0xFF).toByte()
-        frame[3] = (len and 0xFF).toByte()
-        System.arraycopy(payload, 0, frame, 4, len)
-        var sum = 0
-        for (i in 0 until frame.size - 1) {
-            sum = (sum + (frame[i].toInt() and 0xFF)) and 0xFF
-        }
-        frame[frame.size - 1] = ((sum.inv() + 1) and 0xFF).toByte()
-        return frame
-    }
-
-    private val FRAME_HANDSHAKE_A536 = buildSuzukiFrame(
-        0x36,
-        byteArrayOf(0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
-    )
-    private val FRAME_HEARTBEAT_A533 = buildSuzukiFrame(
-        0x33,
-        byteArrayOf(0x01, 0x00, 0x00, 0x00)
-    )
-    private val FRAME_DISPLAY_A531 = buildSuzukiFrame(
-        0x31,
-        byteArrayOf(0x00, 0x00, 0x00, 0x00)
-    )
 
     private val _state = MutableStateFlow<ClusterBleState>(ClusterBleState.Idle)
     val state: StateFlow<ClusterBleState> = _state.asStateFlow()
@@ -81,23 +58,92 @@ object SuzukiBlePoller {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val writeQueue = ConcurrentLinkedQueue<ByteArray>()
+    private var currentFrame: ByteArray? = null
     private var writeInFlight = false
+    private var rejectedCount = 0
     private var bluetoothGatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private var notifyChar: BluetoothGattCharacteristic? = null
     private var activeScanCallback: ScanCallback? = null
     private var discoveredDevice: BluetoothDevice? = null
-    private var pendingBondDevice: BluetoothDevice? = null
-    private var pendingBondName: String = "SBM010025770"
-    private var bondReceiverRegistered = false
     private var appContext: Context? = null
     private var packetsVerified = false
     private var discoveryStarted = false
+    private var invertedChecksum = false
 
-    private val heartbeatRunnable = object : Runnable {
+    private fun computeChecksum(frame: ByteArray, inverted: Boolean): Byte {
+        var sum = 0
+        for (i in 1..27) {
+            sum += frame[i].toInt() and 0xFF
+        }
+        sum = sum and 0xFF
+        return (if (inverted) 255 - sum else sum).toByte()
+    }
+
+    private fun sealFrame(frame: ByteArray): ByteArray {
+        frame[28] = computeChecksum(frame, invertedChecksum)
+        frame[29] = END_BYTE
+        return frame
+    }
+
+    // Exact 30-byte Hello frame (?6): [0]=0xA5, [1]='6', [2..21]=rider ASCII, [22..26]=0xFF, [27]='F'/'R', [28]=sum, [29]=0x7F
+    private fun buildHelloFrame(riderName: String, firstPairing: Boolean): ByteArray {
+        val f = ByteArray(FRAME_SIZE)
+        f[0] = START_BYTE
+        f[1] = '6'.code.toByte()
+        val clean = riderName.take(20)
+        for (i in clean.indices) {
+            f[2 + i] = clean[i].code.toByte()
+        }
+        for (i in 22..26) {
+            f[i] = FF_BYTE
+        }
+        f[27] = (if (firstPairing) 'F' else 'R').code.toByte()
+        return sealFrame(f)
+    }
+
+    // Exact 30-byte Status/Clock frame (?3): sent every ~2s to keep B-series V-Strom SX cluster live
+    private fun buildStatusFrame(): ByteArray {
+        val f = ByteArray(FRAME_SIZE)
+        f[0] = START_BYTE
+        f[1] = '3'.code.toByte()
+        f[2] = '1'.code.toByte()
+        f[3] = 'N'.code.toByte()
+        f[4] = FF_BYTE
+        f[5] = FF_BYTE
+        f[6] = FF_BYTE
+        f[7] = '3'.code.toByte()
+
+        val cal = Calendar.getInstance()
+        val h24 = cal.get(Calendar.HOUR_OF_DAY)
+        val h12 = if (h24 % 12 == 0) 12 else h24 % 12
+        val min = cal.get(Calendar.MINUTE)
+        val sec = cal.get(Calendar.SECOND)
+        val clockStr = String.format("%02d%02d%02d", h12, min, sec)
+        for (i in 0 until 6) {
+            f[8 + i] = clockStr[i].code.toByte()
+        }
+
+        f[14] = 'N'.code.toByte()
+        f[15] = 'N'.code.toByte()
+        for (i in 16..20) {
+            f[i] = FF_BYTE
+        }
+        f[21] = 0
+        f[22] = 0
+        f[23] = 1
+        for (i in 24..27) {
+            f[i] = FF_BYTE
+        }
+        return sealFrame(f)
+    }
+
+    private val statusTickerRunnable = object : Runnable {
         override fun run() {
-            enqueueFrame(FRAME_HEARTBEAT_A533)
-            mainHandler.postDelayed(this, 1000L)
+            if (bluetoothGatt != null && writeChar != null) {
+                enqueueFrame(buildStatusFrame())
+                mainHandler.postDelayed(this, 2000L)
+            }
         }
     }
 
@@ -109,41 +155,18 @@ object SuzukiBlePoller {
         }
     }
 
-    private val handshakeWatchdog = object : Runnable {
-        override fun run() {
-            if (!packetsVerified && bluetoothGatt != null) {
-                writeQueue.clear()
-                writeInFlight = false
-                enqueueFrame(FRAME_HANDSHAKE_A536)
-                enqueueFrame(FRAME_DISPLAY_A531)
-                enqueueFrame(FRAME_HEARTBEAT_A533)
-                mainHandler.postDelayed(this, 3500L)
-            }
+    private val writeTimeoutRunnable = Runnable {
+        if (writeInFlight) {
+            writeInFlight = false
+            currentFrame = null
+            drainWriteQueue()
         }
     }
 
-    private val bondReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
-            val dev = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
-            val target = pendingBondDevice ?: return
-            if (dev.address != target.address) return
-
-            val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
-            if (bondState == BluetoothDevice.BOND_BONDED) {
-                pendingBondDevice = null
-                mainHandler.postDelayed({
-                    val gatt = bluetoothGatt
-                    if (gatt != null) {
-                        startTelemetryHandshake(gatt)
-                    } else {
-                        openGattInternal(context.applicationContext, dev, pendingBondName)
-                    }
-                }, 400L)
-            } else if (bondState == BluetoothDevice.BOND_NONE) {
-                pendingBondDevice = null
-                _state.value = ClusterBleState.Error("PAIR REJECTED")
-            }
+    private val retryWriteRunnable = Runnable {
+        val frame = currentFrame ?: return@Runnable
+        if (bluetoothGatt != null && writeChar != null) {
+            attemptWrite(frame)
         }
     }
 
@@ -182,22 +205,12 @@ object SuzukiBlePoller {
     }
 
     fun init(context: Context) {
-        val appCtx = context.applicationContext
-        appContext = appCtx
-        if (!bondReceiverRegistered) {
-            val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-            if (Build.VERSION.SDK_INT >= 33) {
-                appCtx.registerReceiver(bondReceiver, filter, 2)
-            } else {
-                appCtx.registerReceiver(bondReceiver, filter)
-            }
-            bondReceiverRegistered = true
-        }
+        appContext = context.applicationContext
         if (!hasRequiredPermissions(context)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
         }
-        registerIgnitionBackgroundScan(appCtx)
+        registerIgnitionBackgroundScan(context.applicationContext)
     }
 
     private fun prefs(context: Context): SharedPreferences =
@@ -215,7 +228,7 @@ object SuzukiBlePoller {
 
     fun startScan(context: Context, autoConnectIfSaved: Boolean = true) {
         val appCtx = context.applicationContext
-        init(appCtx)
+        appContext = appCtx
         if (!hasRequiredPermissions(appCtx)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
@@ -231,8 +244,7 @@ object SuzukiBlePoller {
 
             if (_state.value is ClusterBleState.Connected || _state.value is ClusterBleState.Connecting) return
 
-            // If already bonded in Android Bluetooth, connect directly without waiting for scan
-            val alreadyBonded = try {
+            val systemBonded = try {
                 adapter.bondedDevices?.firstOrNull {
                     val n = it.name ?: ""
                     n.startsWith("SBM01", ignoreCase = true) || n.startsWith("SUZUKI", ignoreCase = true)
@@ -240,10 +252,8 @@ object SuzukiBlePoller {
             } catch (_: SecurityException) {
                 null
             }
-            if (autoConnectIfSaved && alreadyBonded != null) {
-                val bName = alreadyBonded.name ?: "SBM010025770"
-                discoveredDevice = alreadyBonded
-                connectToDevice(appCtx, alreadyBonded, bName)
+            if (systemBonded != null) {
+                _state.value = ClusterBleState.Error("UNPAIR IN BT")
                 return
             }
 
@@ -316,7 +326,7 @@ object SuzukiBlePoller {
                 mainHandler.postDelayed({ startScan(context, autoConnectIfSaved = true) }, 300L)
             }
             is ClusterBleState.Scanning -> {
-                discoveredDevice?.let { connectToDevice(context, it, it.name ?: "SBM01") }
+                discoveredDevice?.let { connectToDevice(context, it, it.name ?: "SBM010025770") }
                     ?: startScan(context, autoConnectIfSaved = true)
             }
             else -> startScan(context, autoConnectIfSaved = true)
@@ -325,19 +335,16 @@ object SuzukiBlePoller {
 
     fun connectToDevice(context: Context, device: BluetoothDevice, displayName: String = "SBM010025770") {
         val appCtx = context.applicationContext
-        init(appCtx)
+        appContext = appCtx
         if (!hasRequiredPermissions(appCtx)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
         }
         stopScan(appCtx)
-        openGattInternal(appCtx, device, displayName)
-    }
-
-    private fun openGattInternal(appCtx: Context, device: BluetoothDevice, displayName: String) {
         closeGatt()
         packetsVerified = false
         discoveryStarted = false
+        invertedChecksum = displayName.length >= 2 && displayName[1].uppercaseChar() == 'A'
 
         _state.value = ClusterBleState.Connecting(displayName)
         try {
@@ -351,9 +358,15 @@ object SuzukiBlePoller {
         }
     }
 
+    private fun isStandardService(uuid: UUID): Boolean {
+        val s = uuid.toString().lowercase()
+        return s.endsWith("-0000-1000-8000-00805f9b34fb") &&
+            (s.startsWith("00001800") || s.startsWith("00001801") || s.startsWith("0000180a"))
+    }
+
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            val name = try { gatt.device.name ?: "SBM01" } catch (_: Exception) { "SBM01" }
+            val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
             if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
                 cleanupAfterDisconnect()
                 appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1500L) }
@@ -363,15 +376,14 @@ object SuzukiBlePoller {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 appContext?.let { saveCluster(it, gatt.device, name) }
                 discoveryStarted = false
-                mainHandler.postDelayed({
-                    val mtuRequested = try { gatt.requestMtu(185) } catch (_: Exception) { false }
-                    if (!mtuRequested) {
-                        discoveryStarted = true
-                        try { gatt.discoverServices() } catch (_: Exception) {}
-                    } else {
-                        mainHandler.postDelayed(discoveryFallbackRunnable, 1200L)
-                    }
-                }, 250L)
+                try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Exception) {}
+                val mtuOk = try { gatt.requestMtu(250) } catch (_: Exception) { false }
+                if (!mtuOk) {
+                    discoveryStarted = true
+                    try { gatt.discoverServices() } catch (_: Exception) {}
+                } else {
+                    mainHandler.postDelayed(discoveryFallbackRunnable, 1200L)
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 cleanupAfterDisconnect()
                 appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1500L) }
@@ -391,33 +403,38 @@ object SuzukiBlePoller {
                 _state.value = ClusterBleState.Error("SVC ERR " + status)
                 return
             }
-            val service = gatt.getService(SERVICE_UUID) ?: run {
+
+            val vendorService = gatt.getService(SERVICE_UUID) ?: gatt.services.firstOrNull { s ->
+                !isStandardService(s.uuid) && s.characteristics.size >= 2
+            } ?: run {
                 _state.value = ClusterBleState.Error("NO 0xFFF0")
                 return
             }
 
-            writeChar = service.getCharacteristic(CHAR_WRITE_UUID)
-            notifyChar = service.getCharacteristic(CHAR_NOTIFY_UUID)
+            writeChar = vendorService.getCharacteristic(CHAR_WRITE_UUID) ?: vendorService.characteristics[0]
+            notifyChar = vendorService.getCharacteristic(CHAR_NOTIFY_UUID) ?: vendorService.characteristics[1]
 
-            val nChar = notifyChar ?: run {
-                _state.value = ClusterBleState.Error("NO 0xFFF2")
-                return
-            }
+            val nChar = notifyChar ?: return
             try { gatt.setCharacteristicNotification(nChar, true) } catch (_: Exception) {}
 
             val cccd = nChar.getDescriptor(CCCD_UUID)
             if (cccd != null) {
-                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                val props = nChar.properties
+                cccd.value = if ((props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                } else {
+                    BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                }
                 val ok = try { gatt.writeDescriptor(cccd) } catch (_: Exception) { false }
-                if (!ok) beginBondedHandshake(gatt)
+                if (!ok) startZukiHandshake(gatt)
             } else {
-                beginBondedHandshake(gatt)
+                startZukiHandshake(gatt)
             }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (descriptor.uuid == CCCD_UUID) {
-                beginBondedHandshake(gatt)
+                startZukiHandshake(gatt)
             }
         }
 
@@ -426,27 +443,22 @@ object SuzukiBlePoller {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            mainHandler.removeCallbacks(writeTimeoutRunnable)
             writeInFlight = false
-            if (status == 13 || status == 5 || status == 15) {
-                // Status 13/5/15 = link encryption/bonding required by cluster
-                val dev = gatt.device
-                val name = try { dev.name ?: "SBM01" } catch (_: Exception) { "SBM01" }
-                if (dev.bondState != BluetoothDevice.BOND_BONDED) {
-                    pendingBondDevice = dev
-                    pendingBondName = name
-                    _state.value = ClusterBleState.Connecting("PAIRING " + name)
-                    try { dev.createBond() } catch (_: Exception) {}
-                    return
+            currentFrame = null
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                if (!packetsVerified) {
+                    val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
+                    _state.value = ClusterBleState.Connected(name)
                 }
-            }
-            if (status != BluetoothGatt.GATT_SUCCESS && !packetsVerified) {
+            } else {
                 _state.value = ClusterBleState.Connecting("AUTH W-ERR " + status)
             }
             drainWriteQueue()
         }
 
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            if (characteristic.uuid == CHAR_NOTIFY_UUID) {
+            if (characteristic.uuid == CHAR_NOTIFY_UUID || characteristic.uuid == notifyChar?.uuid) {
                 val packet = characteristic.value ?: return
                 handleIncomingPacket(gatt, packet)
             }
@@ -463,87 +475,117 @@ object SuzukiBlePoller {
         }
     }
 
-    private fun beginBondedHandshake(gatt: BluetoothGatt) {
-        val dev = gatt.device
-        val name = try { dev.name ?: "SBM01" } catch (_: Exception) { "SBM01" }
-        if (dev.bondState != BluetoothDevice.BOND_BONDED) {
-            pendingBondDevice = dev
-            pendingBondName = name
-            _state.value = ClusterBleState.Connecting("ACCEPT PAIR " + name)
-            val bonding = try { dev.createBond() } catch (_: Exception) { false }
-            if (bonding) return
-        }
-        startTelemetryHandshake(gatt)
-    }
+    private fun startZukiHandshake(gatt: BluetoothGatt) {
+        val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
+        _state.value = ClusterBleState.Connecting("HELLO " + name)
 
-    private fun handleIncomingPacket(gatt: BluetoothGatt, packet: ByteArray) {
-        if (!packetsVerified) {
-            packetsVerified = true
-            mainHandler.removeCallbacks(handshakeWatchdog)
-            val name = try { gatt.device.name ?: "SBM01" } catch (_: Exception) { "SBM01" }
-            _state.value = ClusterBleState.Connected(name)
+        val ctx = appContext
+        val firstPair = if (ctx != null) !prefs(ctx).getBoolean(KEY_FIRST_PAIR_DONE, false) else true
+        if (ctx != null && firstPair) {
+            prefs(ctx).edit().putBoolean(KEY_FIRST_PAIR_DONE, true).apply()
         }
-        parseTelemetryFrame(packet)
-    }
 
-    private fun startTelemetryHandshake(gatt: BluetoothGatt) {
-        val name = try { gatt.device.name ?: "SBM01" } catch (_: Exception) { "SBM01" }
-        _state.value = ClusterBleState.Connecting("AUTH " + name)
         writeQueue.clear()
         writeInFlight = false
-        enqueueFrame(FRAME_HANDSHAKE_A536)
-        enqueueFrame(FRAME_DISPLAY_A531)
-        enqueueFrame(FRAME_HEARTBEAT_A533)
-        mainHandler.removeCallbacks(heartbeatRunnable)
-        mainHandler.removeCallbacks(handshakeWatchdog)
-        mainHandler.postDelayed(heartbeatRunnable, 1000L)
-        mainHandler.postDelayed(handshakeWatchdog, 3500L)
+        currentFrame = null
+        rejectedCount = 0
+
+        // Send ?6 Hello twice followed by ?3 Status/Clock (exact Zuki_Nav sequence)
+        enqueueFrame(buildHelloFrame("Abhinav", firstPair))
+        enqueueFrame(buildHelloFrame("Abhinav", false))
+        enqueueFrame(buildStatusFrame())
+
+        mainHandler.removeCallbacks(statusTickerRunnable)
+        mainHandler.postDelayed(statusTickerRunnable, 2000L)
     }
 
     private fun enqueueFrame(frame: ByteArray) {
-        if (writeQueue.size > 8) writeQueue.clear()
+        if (writeQueue.size > 10) writeQueue.clear()
         writeQueue.offer(frame)
         drainWriteQueue()
     }
 
     private fun drainWriteQueue() {
-        if (writeInFlight) return
+        if (writeInFlight || currentFrame != null) return
+        val next = writeQueue.poll() ?: return
+        currentFrame = next
+        rejectedCount = 0
+        attemptWrite(next)
+    }
+
+    private fun attemptWrite(frame: ByteArray) {
         val gatt = bluetoothGatt ?: return
         val wChar = writeChar ?: return
-        val nextFrame = writeQueue.poll() ?: return
 
         val props = wChar.properties
-        val useNoResp = (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-        wChar.writeType = if (useNoResp) {
-            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        } else {
+        val writeType = if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         }
-        wChar.value = nextFrame
 
-        writeInFlight = true
-        val ok = try { gatt.writeCharacteristic(wChar) } catch (_: Exception) { false }
-        if (!ok) {
-            writeInFlight = false
-            _state.value = ClusterBleState.Connecting("AUTH TX RETRY")
-        } else if (useNoResp) {
-            mainHandler.postDelayed({
-                writeInFlight = false
-                drainWriteQueue()
-            }, 60L)
+        val ok = if (Build.VERSION.SDK_INT >= 33) {
+            try { gatt.writeCharacteristic(wChar, frame, writeType) == BluetoothGatt.GATT_SUCCESS } catch (_: Exception) { false }
+        } else {
+            try {
+                wChar.writeType = writeType
+                wChar.value = frame
+                gatt.writeCharacteristic(wChar)
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        if (ok) {
+            rejectedCount = 0
+            writeInFlight = true
+            mainHandler.removeCallbacks(writeTimeoutRunnable)
+            mainHandler.postDelayed(writeTimeoutRunnable, 1000L)
+        } else if (rejectedCount < MAX_REJECTED) {
+            rejectedCount++
+            mainHandler.postDelayed(retryWriteRunnable, 50L)
+        } else {
+            rejectedCount = 0
+            currentFrame = null
+            drainWriteQueue()
         }
     }
 
-    private fun parseTelemetryFrame(data: ByteArray) {
-        if (data.size < 14) return
-        if (data[0] != 0xA5.toByte() || data[1] != 0x37.toByte()) return
+    private fun handleIncomingPacket(gatt: BluetoothGatt, packet: ByteArray) {
+        if (!packetsVerified) {
+            packetsVerified = true
+            val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
+            _state.value = ClusterBleState.Connected(name)
+        }
+        parseBikeDataFrame(packet)
+    }
 
-        val speedKmh = data[4].toInt() and 0xFF
-        val engineTempC = (data[6].toInt() and 0xFF) - 40
-        val fuelBars = data[8].toInt() and 0x0F
-        val odoKm = ((data[9].toInt() and 0xFF) shl 16) or
-                    ((data[10].toInt() and 0xFF) shl 8) or
-                    (data[11].toInt() and 0xFF)
+    private fun parseAsciiDigits(frame: ByteArray, offset: Int, len: Int): Int? {
+        var value = 0
+        for (i in offset until offset + len) {
+            val d = (frame[i].toInt() and 0xFF) - '0'.code
+            if (d !in 0..9) return null
+            value = value * 10 + d
+        }
+        return value
+    }
+
+    // Exact 30-byte BikeData (?7) parser from th4rv4/Zuki_Nav
+    private fun parseBikeDataFrame(frame: ByteArray) {
+        if (frame.size != FRAME_SIZE) return
+        if (frame[0] != START_BYTE || frame[1] != '7'.code.toByte() || frame[29] != END_BYTE) return
+
+        val c = frame[28]
+        if (c != computeChecksum(frame, false) && c != computeChecksum(frame, true)) return
+
+        val speedKmh = parseAsciiDigits(frame, 2, 3) ?: return
+        val odoKm = parseAsciiDigits(frame, 5, 6) ?: return
+
+        val fuelRaw = frame[24].toInt() and 0xFF
+        val fuelBars = if (fuelRaw in '0'.code..('0'.code + 6)) fuelRaw - '0'.code else 5
+
+        val tempRaw = frame[25].toInt() and 0xFF
+        val engineTempC = if (tempRaw != 0xFF) tempRaw else -1
 
         pushToHudData(speedKmh, engineTempC, fuelBars, odoKm)
     }
@@ -569,7 +611,9 @@ object SuzukiBlePoller {
             }
 
             setIntField("speed", "speedKmh", "clusterSpeed", value = speedKmh)
-            setIntField("engineTemp", "engineTempC", "coolantTemp", "oilTemp", value = engineTempC)
+            if (engineTempC >= 0) {
+                setIntField("engineTemp", "engineTempC", "coolantTemp", "oilTemp", value = engineTempC)
+            }
             setIntField("fuel", "fuelBars", "fuelLevel", value = fuelBars)
             setIntField("odo", "odometer", "odometerKm", value = odometerKm)
         } catch (_: Exception) {
@@ -612,11 +656,14 @@ object SuzukiBlePoller {
     }
 
     private fun cleanupAfterDisconnect() {
-        mainHandler.removeCallbacks(heartbeatRunnable)
-        mainHandler.removeCallbacks(handshakeWatchdog)
+        mainHandler.removeCallbacks(statusTickerRunnable)
         mainHandler.removeCallbacks(discoveryFallbackRunnable)
+        mainHandler.removeCallbacks(writeTimeoutRunnable)
+        mainHandler.removeCallbacks(retryWriteRunnable)
         writeQueue.clear()
         writeInFlight = false
+        currentFrame = null
+        rejectedCount = 0
         packetsVerified = false
         discoveryStarted = false
         closeGatt()
