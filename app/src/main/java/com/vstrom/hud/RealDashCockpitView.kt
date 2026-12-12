@@ -51,6 +51,7 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
     // Smoothed 60 FPS display states
     private var dispRpm = 0f
     private var dispSpeed = 0f
+    private var dispGpsSpeed = -1f
     private var dispTemp = 0f
     private var dispFuel = 0f
     private var dispVolt = 14.1f
@@ -557,7 +558,8 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
 
         labelTextPaint.textSize = dialR * 0.085f
         labelTextPaint.color = 0xFF38BDF8.toInt()
-        canvas.drawText("KM/H", cx, cy + dialR * 0.21f, labelTextPaint)
+        val gtSub = if (dispGpsSpeed >= 0f) "KM/H  •  GPS " + dispGpsSpeed.roundToInt() else "KM/H  •  5S BLE"
+        canvas.drawText(gtSub, cx, cy + dialR * 0.21f, labelTextPaint)
 
         // Gear badge inside bottom of tach
         valueTextPaint.textSize = dialR * 0.14f
@@ -744,7 +746,8 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
 
         labelTextPaint.textSize = h * 0.045f
         labelTextPaint.color = 0xFF38BDF8.toInt()
-        canvas.drawText("KM/H   •   " + dispRpm.roundToInt() + " RPM", lCx, h * 0.74f, labelTextPaint)
+        val gpsTag = if (dispGpsSpeed >= 0f) dispGpsSpeed.roundToInt().toString() + " KM/H" else "--"
+        canvas.drawText("BIKE KM/H   •   GPS: " + gpsTag, lCx, h * 0.74f, labelTextPaint)
 
         valueTextPaint.textSize = h * 0.08f
         valueTextPaint.color = if (dispGear == "N") 0xFF10B981.toInt() else 0xFFF59E0B.toInt()
@@ -833,7 +836,7 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         labelTextPaint.textSize = r * 0.11f
         labelTextPaint.color = 0xFF00E5FF.toInt()
         canvas.drawText(
-            "GEAR " + dispGear + "   •   " + dispTemp.roundToInt() + "°C   •   " + abs(dispLean).roundToInt() + "°",
+            "GPS " + (if (dispGpsSpeed >= 0f) dispGpsSpeed.roundToInt().toString() else "--") + "   •   G" + dispGear + "   •   " + (if (dispTemp > 0.5f) dispTemp.roundToInt().toString() + "°C" else "--°C"),
             cx,
             cy + r * 0.44f,
             labelTextPaint

@@ -599,6 +599,15 @@ object SuzukiBlePoller {
         val tempRaw = frame[25].toInt() and 0xFF
         val engineTempC = if (tempRaw != 0xFF) tempRaw else -1
 
+        val nowMs = System.currentTimeMillis()
+        if (hasLiveData && lastBleSpeedMs > 0L) {
+            val dtSec = ((nowMs - lastBleSpeedMs) / 1000f).coerceIn(1.0f, 10.0f)
+            val rawSlope = ((speedKmh - liveSpeedKmh) / dtSec).coerceIn(-16f, 16f)
+            bleSlopeKmhPerSec = if (speedKmh == 0) 0f else rawSlope
+        } else {
+            bleSlopeKmhPerSec = 0f
+        }
+        lastBleSpeedMs = nowMs
         liveSpeedKmh = speedKmh
         liveOdoKm = odoKm
         liveTripAKm = tripATenths / 10.0
