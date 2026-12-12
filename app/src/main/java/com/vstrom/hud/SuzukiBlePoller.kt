@@ -8,7 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -19,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
+import kotlin.math.abs
 
 sealed class ClusterBleState {
     object Idle : ClusterBleState()
@@ -50,7 +55,7 @@ object SuzukiBlePoller {
     val CHAR_NOTIFY_UUID: UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-    // Direct live telemetry read by RealDashCockpitView at 60 FPS (zero reflection)
+    // Direct live cluster telemetry read by RealDashCockpitView at 60 FPS
     @Volatile var hasLiveData: Boolean = false
     @Volatile var liveSpeedKmh: Int = 0
     @Volatile var liveOdoKm: Int = 0
@@ -58,6 +63,14 @@ object SuzukiBlePoller {
     @Volatile var liveFuelBars: Int = -1
     @Volatile var liveEngineTempC: Int = -1
     @Volatile var rxPacketCount: Int = 0
+
+    // 5s BLE slope + GPS trend state
+    @Volatile var liveGpsSpeedKmh: Float = -1f
+    @Volatile var lastGpsFixMs: Long = 0L
+    @Volatile var gpsTrendKmhPerSec: Float = 0f
+    @Volatile var lastBleSpeedMs: Long = 0L
+    @Volatile var bleSlopeKmhPerSec: Float = 0f
+    private var gpsStarted = false
 
     private val _state = MutableStateFlow<ClusterBleState>(ClusterBleState.Idle)
     val state: StateFlow<ClusterBleState> = _state.asStateFlow()
@@ -79,6 +92,63 @@ object SuzukiBlePoller {
     private var packetsVerified = false
     private var discoveryStarted = false
     private var invertedChecksum = false
+
+    fun getPredictedBikeSpeedKmh(): Float {
+        if (!hasLiveData) return 0f
+        val base = liveSpeedKmh.toFloat()
+        if (base <= 0f && liveGpsSpeedKmh < 2.5f) return 0f
+        val now = System.currentTimeMillis()
+        val elapsedSec = ((now - lastBleSpeedMs).coerceAtLeast(0L).toFloat() / 1000f).coerceAtMost(5.2f)
+
+        val gpsFresh = liveGpsSpeedKmh >= 0f && (now - lastGpsFixMs) < 4500L
+        var slope = bleSlopeKmhPerSec * 0.65f
+
+        if (gpsFresh) {
+            if (gpsTrendKmhPerSec < -2.5f && slope > 0f) {
+                slope = gpsTrendKmhPerSec * 0.55f
+            } else if (gpsTrendKmhPerSec > 2.5f && slope < 0f) {
+                slope = gpsTrendKmhPerSec * 0.55f
+            } else if (abs(gpsTrendKmhPerSec) < 1.2f) {
+                slope *= 0.25f
+            }
+        }
+
+        val delta = (slope * elapsedSec).coerceIn(-14f, 14f)
+        return (base + delta).coerceIn(0f, 220f)
+    }
+
+    private val gpsListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            if (location.hasSpeed()) {
+                val now = System.currentTimeMillis()
+                val rawKmh = location.speed * 3.6f
+                val kmh = if (rawKmh < 1.8f) 0f else rawKmh
+                if (liveGpsSpeedKmh >= 0f && lastGpsFixMs > 0L) {
+                    val dt = ((now - lastGpsFixMs).toFloat() / 1000f).coerceIn(0.4f, 5.0f)
+                    val instRate = ((kmh - liveGpsSpeedKmh) / dt).coerceIn(-18f, 18f)
+                    gpsTrendKmhPerSec += (instRate - gpsTrendKmhPerSec) * 0.45f
+                }
+                liveGpsSpeedKmh = kmh
+                lastGpsFixMs = now
+            }
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
+    }
+
+    private fun startGpsSpeed1Hz(context: Context) {
+        if (gpsStarted || !hasRequiredPermissions(context)) return
+        try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, gpsListener, Looper.getMainLooper())
+                gpsStarted = true
+            }
+        } catch (_: Exception) {}
+    }
 
     private fun computeChecksum(frame: ByteArray, inverted: Boolean): Byte {
         var sum = 0
@@ -217,6 +287,7 @@ object SuzukiBlePoller {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
         }
+        startGpsSpeed1Hz(context.applicationContext)
         registerIgnitionBackgroundScan(context.applicationContext)
     }
 
@@ -240,6 +311,7 @@ object SuzukiBlePoller {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
         }
+        startGpsSpeed1Hz(appCtx)
 
         try {
             val manager = appCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -347,11 +419,14 @@ object SuzukiBlePoller {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
         }
+        startGpsSpeed1Hz(appCtx)
         stopScan(appCtx)
         closeGatt()
         packetsVerified = false
         hasLiveData = false
         rxPacketCount = 0
+        lastBleSpeedMs = 0L
+        bleSlopeKmhPerSec = 0f
         discoveryStarted = false
         invertedChecksum = displayName.length >= 2 && displayName[1].uppercaseChar() == 'A'
 
@@ -577,7 +652,6 @@ object SuzukiBlePoller {
         return value
     }
 
-    // Exact 30-byte BikeData (?7) parser from th4rv4/Zuki_Nav
     private fun parseBikeDataFrame(frame: ByteArray) {
         if (frame.size != FRAME_SIZE) return
         if (frame[0] != START_BYTE || frame[1] != '7'.code.toByte() || frame[29] != END_BYTE) return
@@ -601,13 +675,14 @@ object SuzukiBlePoller {
 
         val nowMs = System.currentTimeMillis()
         if (hasLiveData && lastBleSpeedMs > 0L) {
-            val dtSec = ((nowMs - lastBleSpeedMs) / 1000f).coerceIn(1.0f, 10.0f)
-            val rawSlope = ((speedKmh - liveSpeedKmh) / dtSec).coerceIn(-16f, 16f)
+            val dtSec = ((nowMs - lastBleSpeedMs).toFloat() / 1000f).coerceIn(1.0f, 10.0f)
+            val rawSlope = ((speedKmh - liveSpeedKmh).toFloat() / dtSec).coerceIn(-16f, 16f)
             bleSlopeKmhPerSec = if (speedKmh == 0) 0f else rawSlope
         } else {
             bleSlopeKmhPerSec = 0f
         }
         lastBleSpeedMs = nowMs
+
         liveSpeedKmh = speedKmh
         liveOdoKm = odoKm
         liveTripAKm = tripATenths / 10.0
@@ -663,6 +738,8 @@ object SuzukiBlePoller {
         packetsVerified = false
         hasLiveData = false
         rxPacketCount = 0
+        lastBleSpeedMs = 0L
+        bleSlopeKmhPerSec = 0f
         discoveryStarted = false
         closeGatt()
     }

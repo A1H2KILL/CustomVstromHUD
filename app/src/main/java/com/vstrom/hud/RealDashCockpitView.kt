@@ -39,6 +39,7 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
             demoStartMs = SystemClock.uptimeMillis()
             if (!value) {
                 dispSpeed = 0f
+                dispGpsSpeed = -1f
                 dispRpm = 0f
                 dispTemp = 0f
                 dispFuel = 0f
@@ -66,7 +67,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
     private var demoStartMs = 0L
     private var running = false
 
-    // Cached reflection bindings for HudData (zero per-frame lookup cost)
     private var hudInstance: Any? = null
     private var fSpeed: Field? = null
     private var fRpm: Field? = null
@@ -80,7 +80,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
-    // Pre-allocated Paints, Paths, Rects, and Shaders (zero allocation in onDraw)
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0x1438BDF8
@@ -257,7 +256,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         val ax = event.values[0]
         val ay = event.values[1]
         val az = event.values[2]
-        // Compute landscape roll/bank angle in degrees
         val rawDeg = Math.toDegrees(atan2(ay.toDouble(), hypot(ax.toDouble(), az.toDouble()))).toFloat()
         val clamped = rawDeg.coerceIn(-48f, 48f)
         sensorLeanDeg += (clamped - sensorLeanDeg) * 0.18f
@@ -267,7 +265,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_DOWN) {
-            // Tapping right telemetry pod resets peak left/right lean memory
             if (rightPodRect.contains(event.x, event.y)) {
                 peakLeftLean = 0f
                 peakRightLean = 0f
@@ -348,7 +345,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
 
         if (demoMode) {
             val t = ((SystemClock.uptimeMillis() - demoStartMs) % 14000L) / 1000f
-            // Simulate 1st -> 4th gear pull up to 10,200 RPM with cornering lean
             val targetRpm: Float
             val targetSpeed: Float
             val gear: String
@@ -383,14 +379,24 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
 
             dispRpm += (targetRpm - dispRpm) * alpha
             dispSpeed += (targetSpeed - dispSpeed) * alpha
+            dispGpsSpeed = (dispSpeed * 0.94f).coerceAtLeast(0f)
             dispLean += (targetLean - dispLean) * alpha
             dispTemp += (targetTemp - dispTemp) * alpha
             dispFuel = 5f
             dispVolt = 14.3f
+            dispOdo = 4326
             dispGear = gear
         } else {
             val zukiLive = SuzukiBlePoller.hasLiveData
-            val rawSpeed = if (zukiLive) SuzukiBlePoller.liveSpeedKmh.toFloat() else readNumberField(fSpeed, 0f).coerceIn(0f, 220f)
+            val gpsFresh = SuzukiBlePoller.liveGpsSpeedKmh >= 0f &&
+                (System.currentTimeMillis() - SuzukiBlePoller.lastGpsFixMs) < 5000L
+            dispGpsSpeed = if (gpsFresh) SuzukiBlePoller.liveGpsSpeedKmh else -1f
+
+            val rawSpeed = if (zukiLive) {
+                SuzukiBlePoller.getPredictedBikeSpeedKmh()
+            } else {
+                readNumberField(fSpeed, 0f).coerceIn(0f, 220f)
+            }
             val rawRpm = readNumberField(fRpm, 0f).coerceIn(0f, MAX_RPM)
             val rawTemp = if (zukiLive && SuzukiBlePoller.liveEngineTempC >= 0) {
                 SuzukiBlePoller.liveEngineTempC.toFloat()
@@ -411,7 +417,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
             val hudLean = readNumberField(fLean, Float.NaN)
             val targetLean = if (!hudLean.isNaN()) hudLean else sensorLeanDeg
 
-            // If cluster gives speed without OBD2 RPM, synthesize realistic cruising RPM estimate
             val effectiveRpm = if (rawRpm > 100f) {
                 rawRpm
             } else if (rawSpeed > 2f) {
@@ -454,7 +459,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        // Base radial cockpit background
         canvas.drawRect(0f, 0f, w, h, bgPaint)
 
         when (currentTheme) {
@@ -464,11 +468,7 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         }
     }
 
-    // =========================================================================
-    // THEME 1: REALDASH GT (240-deg Sweeping Tach, Needle, Shift LEDs, Twin Pods)
-    // =========================================================================
     private fun drawRealDashGt(canvas: Canvas, w: Float, h: Float) {
-        // Subtle technical background grid
         val step = h * 0.12f
         var gx = step
         while (gx < w) {
@@ -476,19 +476,16 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
             gx += step
         }
 
-        // Top 16-LED Sequential Shift Light Array
         drawShiftLightBar(canvas, w * 0.22f, h * 0.105f, w * 0.78f, h * 0.135f)
 
         val cx = mainTachRect.centerX()
         val cy = mainTachRect.centerY()
         val dialR = mainTachRect.width() * 0.5f
 
-        // Outer metallic bezel ring
         podBorderPaint.color = if (dispRpm >= SHIFT_RPM) 0xFFFF1744.toInt() else 0xFF1E293B.toInt()
         podBorderPaint.strokeWidth = 3f
         canvas.drawOval(outerBezelRect, podBorderPaint)
 
-        // Tachometer track + live SweepGradient powerband
         val strokeW = dialR * 0.14f
         trackArcPaint.strokeWidth = strokeW
         activeArcPaint.strokeWidth = strokeW
@@ -497,7 +494,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         val rpmFrac = (dispRpm / MAX_RPM).coerceIn(0f, 1f)
         canvas.drawArc(mainTachRect, 150f, 240f * rpmFrac, false, activeArcPaint)
 
-        // Major & minor radial tick marks (0 to 11k RPM)
         val totalTicks = 55
         for (i in 0..totalTicks) {
             val frac = i.toFloat() / totalTicks
@@ -533,7 +529,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
             }
         }
 
-        // Glowing Analog Needle
         val needleAngle = 150f + rpmFrac * 240f
         canvas.save()
         canvas.rotate(needleAngle, cx, cy)
@@ -547,7 +542,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         canvas.drawPath(needlePath, needlePaint)
         canvas.restore()
 
-        // Center Speed & Gear Core
         canvas.drawCircle(cx, cy, dialR * 0.44f, hubPaint)
         podBorderPaint.color = 0xFF1E293B.toInt()
         podBorderPaint.strokeWidth = 2f
@@ -556,25 +550,20 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         speedTextPaint.textSize = dialR * 0.36f
         canvas.drawText(dispSpeed.roundToInt().toString(), cx, cy + dialR * 0.08f, speedTextPaint)
 
-        labelTextPaint.textSize = dialR * 0.085f
+        labelTextPaint.textSize = dialR * 0.075f
         labelTextPaint.color = 0xFF38BDF8.toInt()
         val gtSub = if (dispGpsSpeed >= 0f) "KM/H  •  GPS " + dispGpsSpeed.roundToInt() else "KM/H  •  5S BLE"
         canvas.drawText(gtSub, cx, cy + dialR * 0.21f, labelTextPaint)
 
-        // Gear badge inside bottom of tach
         valueTextPaint.textSize = dialR * 0.14f
         valueTextPaint.color = if (dispGear == "N") 0xFF10B981.toInt() else 0xFFF59E0B.toInt()
         canvas.drawText("G " + dispGear, cx, cy + dialR * 0.36f, valueTextPaint)
 
-        // Digital RPM readout below tach
         labelTextPaint.textSize = dialR * 0.09f
         labelTextPaint.color = 0xFF94A3B8.toInt()
         canvas.drawText(dispRpm.roundToInt().toString() + " RPM", cx, cy + dialR * 0.72f, labelTextPaint)
 
-        // Left Pod: Oil/Engine Temp + Fuel Level
         drawLeftTelemetryPod(canvas)
-
-        // Right Pod: Artificial Horizon Lean Angle + Voltage & ODO
         drawRightTelemetryPod(canvas)
     }
 
@@ -628,13 +617,13 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
 
         valueTextPaint.textSize = r * 0.44f
         valueTextPaint.color = subArcPaint.color
-        canvas.drawText((if (dispTemp > 0.5f) dispTemp.roundToInt().toString() + "°C" else "--°C"), cx, cy + r * 0.14f, valueTextPaint)
+        val tempLabel = if (dispTemp > 0.5f) dispTemp.roundToInt().toString() + "°C" else "--°C"
+        canvas.drawText(tempLabel, cx, cy + r * 0.14f, valueTextPaint)
 
         labelTextPaint.textSize = r * 0.22f
         labelTextPaint.color = 0xFF94A3B8.toInt()
         canvas.drawText("OIL TEMP", cx, cy + r * 0.65f, labelTextPaint)
 
-        // 6-Bar Fuel Gauge in bottom half of left pod
         val barAreaTop = leftPodRect.top + leftPodRect.height() * 0.64f
         val barAreaBot = leftPodRect.bottom - leftPodRect.height() * 0.12f
         val barLeft = leftPodRect.left + leftPodRect.width() * 0.14f
@@ -668,7 +657,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         val cy = leanArcRect.centerY()
         val r = leanArcRect.width() * 0.5f
 
-        // RealDash Gyro Artificial Horizon
         subArcPaint.strokeWidth = r * 0.14f
         subArcPaint.color = 0xFF1E293B.toInt()
         canvas.drawArc(leanArcRect, 180f, 180f, false, subArcPaint)
@@ -698,7 +686,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
             labelTextPaint
         )
 
-        // Bottom half: Battery Voltage & Odometer
         val midY = rightPodRect.top + rightPodRect.height() * 0.68f
         valueTextPaint.textSize = r * 0.40f
         valueTextPaint.color = if (dispVolt < 12.2f) 0xFFF59E0B.toInt() else 0xFF10B981.toInt()
@@ -709,9 +696,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         canvas.drawText("ODO " + dispOdo + " KM", cx, midY + r * 0.46f, labelTextPaint)
     }
 
-    // =========================================================================
-    // THEME 2: SUZUKI RALLY (Adventure Tower + Segmented Powerband + Big Cards)
-    // =========================================================================
     private fun drawSuzukiRally(canvas: Canvas, w: Float, h: Float) {
         val pad = w * 0.03f
         val barTop = h * 0.13f
@@ -733,7 +717,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
             canvas.drawRoundRect(ledRect, 4f, 4f, ledPaint)
         }
 
-        // Left Giant Speed + RPM Tower
         val leftBoxRight = w * 0.54f
         cardRect.set(pad, h * 0.25f, leftBoxRight, h * 0.94f)
         podBorderPaint.color = 0xFF1E293B.toInt()
@@ -744,16 +727,15 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         speedTextPaint.textSize = h * 0.34f
         canvas.drawText(dispSpeed.roundToInt().toString(), lCx, h * 0.62f, speedTextPaint)
 
-        labelTextPaint.textSize = h * 0.045f
+        labelTextPaint.textSize = h * 0.042f
         labelTextPaint.color = 0xFF38BDF8.toInt()
         val gpsTag = if (dispGpsSpeed >= 0f) dispGpsSpeed.roundToInt().toString() + " KM/H" else "--"
         canvas.drawText("BIKE KM/H   •   GPS: " + gpsTag, lCx, h * 0.74f, labelTextPaint)
 
-        valueTextPaint.textSize = h * 0.08f
+        valueTextPaint.textSize = h * 0.075f
         valueTextPaint.color = if (dispGear == "N") 0xFF10B981.toInt() else 0xFFF59E0B.toInt()
-        canvas.drawText("GEAR " + dispGear + "   |   ODO " + dispOdo + " KM", lCx, h * 0.87f, valueTextPaint)
+        canvas.drawText("GEAR " + dispGear + "   •   ODO " + dispOdo + " KM", lCx, h * 0.87f, valueTextPaint)
 
-        // Right 2x2 Rally Telemetry Cards
         val rLeft = leftBoxRight + pad * 0.7f
         val rRight = w - pad
         val midX = (rLeft + rRight) * 0.5f
@@ -761,8 +743,9 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         val midY = (topCardTop + h * 0.94f) * 0.5f
         val cGap = pad * 0.5f
 
+        val tempText = if (dispTemp > 0.5f) dispTemp.roundToInt().toString() + "°C" else "--°C"
         drawRallyCard(canvas, rLeft, topCardTop, midX - cGap * 0.5f, midY - cGap * 0.5f,
-            "OIL TEMP", (if (dispTemp > 0.5f) dispTemp.roundToInt().toString() + "°C" else "--°C"),
+            "OIL TEMP", tempText,
             if (dispTemp >= 118f) 0xFFFF1744.toInt() else 0xFF10B981.toInt())
 
         drawRallyCard(canvas, midX + cGap * 0.5f, topCardTop, rRight, midY - cGap * 0.5f,
@@ -805,9 +788,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         canvas.drawText(value, cx, cy + (b - t) * 0.22f, valueTextPaint)
     }
 
-    // =========================================================================
-    // THEME 3: CYBER HUD (Minimalist Night / Windshield Telemetry Arcs)
-    // =========================================================================
     private fun drawCyberHud(canvas: Canvas, w: Float, h: Float) {
         val cx = w * 0.5f
         val cy = h * 0.54f
@@ -817,7 +797,6 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         trackArcPaint.strokeWidth = r * 0.08f
         activeArcPaint.strokeWidth = r * 0.08f
 
-        // Left & Right symmetric telemetry wings
         canvas.drawArc(mainTachRect, 125f, 110f, false, trackArcPaint)
         canvas.drawArc(mainTachRect, -55f, 110f, false, trackArcPaint)
 
@@ -833,10 +812,12 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         speedTextPaint.textSize = r * 0.56f
         canvas.drawText(dispSpeed.roundToInt().toString(), cx, cy + r * 0.16f, speedTextPaint)
 
-        labelTextPaint.textSize = r * 0.11f
+        labelTextPaint.textSize = r * 0.105f
         labelTextPaint.color = 0xFF00E5FF.toInt()
+        val gpsText = if (dispGpsSpeed >= 0f) dispGpsSpeed.roundToInt().toString() else "--"
+        val tempStr = if (dispTemp > 0.5f) dispTemp.roundToInt().toString() + "°C" else "--°C"
         canvas.drawText(
-            "GPS " + (if (dispGpsSpeed >= 0f) dispGpsSpeed.roundToInt().toString() else "--") + "   •   G" + dispGear + "   •   " + (if (dispTemp > 0.5f) dispTemp.roundToInt().toString() + "°C" else "--°C"),
+            "GPS " + gpsText + "   •   G" + dispGear + "   •   " + tempStr,
             cx,
             cy + r * 0.44f,
             labelTextPaint
