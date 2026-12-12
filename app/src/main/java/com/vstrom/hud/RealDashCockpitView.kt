@@ -37,20 +37,28 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         set(value) {
             field = value
             demoStartMs = SystemClock.uptimeMillis()
+            if (!value) {
+                dispSpeed = 0f
+                dispRpm = 0f
+                dispTemp = 0f
+                dispFuel = 0f
+                dispOdo = 0
+                dispGear = "N"
+            }
             invalidate()
         }
 
     // Smoothed 60 FPS display states
     private var dispRpm = 0f
     private var dispSpeed = 0f
-    private var dispTemp = 78f
-    private var dispFuel = 5f
+    private var dispTemp = 0f
+    private var dispFuel = 0f
     private var dispVolt = 14.1f
     private var dispLean = 0f
     private var sensorLeanDeg = 0f
     private var peakLeftLean = 0f
     private var peakRightLean = 0f
-    private var dispOdo = 4326
+    private var dispOdo = 0
     private var dispGear = "N"
 
     private var lastFrameNs = 0L
@@ -380,12 +388,25 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
             dispVolt = 14.3f
             dispGear = gear
         } else {
-            val rawSpeed = readNumberField(fSpeed, 0f).coerceIn(0f, 220f)
+            val zukiLive = SuzukiBlePoller.hasLiveData
+            val rawSpeed = if (zukiLive) SuzukiBlePoller.liveSpeedKmh.toFloat() else readNumberField(fSpeed, 0f).coerceIn(0f, 220f)
             val rawRpm = readNumberField(fRpm, 0f).coerceIn(0f, MAX_RPM)
-            val rawTemp = readNumberField(fTemp, dispTemp).coerceIn(20f, 150f)
-            val rawFuel = readNumberField(fFuel, dispFuel).coerceIn(0f, 6f)
+            val rawTemp = if (zukiLive && SuzukiBlePoller.liveEngineTempC >= 0) {
+                SuzukiBlePoller.liveEngineTempC.toFloat()
+            } else {
+                readNumberField(fTemp, dispTemp).coerceIn(0f, 150f)
+            }
+            val rawFuel = if (zukiLive && SuzukiBlePoller.liveFuelBars >= 0) {
+                SuzukiBlePoller.liveFuelBars.toFloat()
+            } else {
+                readNumberField(fFuel, dispFuel).coerceIn(0f, 6f)
+            }
             val rawVolt = readNumberField(fVolt, dispVolt).coerceIn(9f, 16.5f)
-            val rawOdo = readNumberField(fOdo, dispOdo.toFloat()).toInt()
+            val rawOdo = if (zukiLive && SuzukiBlePoller.liveOdoKm > 0) {
+                SuzukiBlePoller.liveOdoKm
+            } else {
+                readNumberField(fOdo, dispOdo.toFloat()).toInt()
+            }
             val hudLean = readNumberField(fLean, Float.NaN)
             val targetLean = if (!hudLean.isNaN()) hudLean else sensorLeanDeg
 
@@ -605,7 +626,7 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
 
         valueTextPaint.textSize = r * 0.44f
         valueTextPaint.color = subArcPaint.color
-        canvas.drawText(dispTemp.roundToInt().toString() + "°C", cx, cy + r * 0.14f, valueTextPaint)
+        canvas.drawText((if (dispTemp > 0.5f) dispTemp.roundToInt().toString() + "°C" else "--°C"), cx, cy + r * 0.14f, valueTextPaint)
 
         labelTextPaint.textSize = r * 0.22f
         labelTextPaint.color = 0xFF94A3B8.toInt()
@@ -738,7 +759,7 @@ class RealDashCockpitView(context: Context) : View(context), Choreographer.Frame
         val cGap = pad * 0.5f
 
         drawRallyCard(canvas, rLeft, topCardTop, midX - cGap * 0.5f, midY - cGap * 0.5f,
-            "OIL TEMP", dispTemp.roundToInt().toString() + "°C",
+            "OIL TEMP", (if (dispTemp > 0.5f) dispTemp.roundToInt().toString() + "°C" else "--°C"),
             if (dispTemp >= 118f) 0xFFFF1744.toInt() else 0xFF10B981.toInt())
 
         drawRallyCard(canvas, midX + cGap * 0.5f, topCardTop, rRight, midY - cGap * 0.5f,

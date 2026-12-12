@@ -50,6 +50,15 @@ object SuzukiBlePoller {
     val CHAR_NOTIFY_UUID: UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
+    // Direct live telemetry read by RealDashCockpitView at 60 FPS (zero reflection)
+    @Volatile var hasLiveData: Boolean = false
+    @Volatile var liveSpeedKmh: Int = 0
+    @Volatile var liveOdoKm: Int = 0
+    @Volatile var liveTripAKm: Double = 0.0
+    @Volatile var liveFuelBars: Int = -1
+    @Volatile var liveEngineTempC: Int = -1
+    @Volatile var rxPacketCount: Int = 0
+
     private val _state = MutableStateFlow<ClusterBleState>(ClusterBleState.Idle)
     val state: StateFlow<ClusterBleState> = _state.asStateFlow()
 
@@ -86,7 +95,6 @@ object SuzukiBlePoller {
         return frame
     }
 
-    // Exact 30-byte Hello frame (?6): [0]=0xA5, [1]='6', [2..21]=rider ASCII, [22..26]=0xFF, [27]='F'/'R', [28]=sum, [29]=0x7F
     private fun buildHelloFrame(riderName: String, firstPairing: Boolean): ByteArray {
         val f = ByteArray(FRAME_SIZE)
         f[0] = START_BYTE
@@ -102,7 +110,6 @@ object SuzukiBlePoller {
         return sealFrame(f)
     }
 
-    // Exact 30-byte Status/Clock frame (?3): sent every ~2s to keep B-series V-Strom SX cluster live
     private fun buildStatusFrame(): ByteArray {
         val f = ByteArray(FRAME_SIZE)
         f[0] = START_BYTE
@@ -343,6 +350,8 @@ object SuzukiBlePoller {
         stopScan(appCtx)
         closeGatt()
         packetsVerified = false
+        hasLiveData = false
+        rxPacketCount = 0
         discoveryStarted = false
         invertedChecksum = displayName.length >= 2 && displayName[1].uppercaseChar() == 'A'
 
@@ -490,7 +499,6 @@ object SuzukiBlePoller {
         currentFrame = null
         rejectedCount = 0
 
-        // Send ?6 Hello twice followed by ?3 Status/Clock (exact Zuki_Nav sequence)
         enqueueFrame(buildHelloFrame("Abhinav", firstPair))
         enqueueFrame(buildHelloFrame("Abhinav", false))
         enqueueFrame(buildStatusFrame())
@@ -552,11 +560,10 @@ object SuzukiBlePoller {
     }
 
     private fun handleIncomingPacket(gatt: BluetoothGatt, packet: ByteArray) {
-        if (!packetsVerified) {
-            packetsVerified = true
-            val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
-            _state.value = ClusterBleState.Connected(name)
-        }
+        rxPacketCount++
+        val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
+        packetsVerified = true
+        _state.value = ClusterBleState.Connected(name + " #" + rxPacketCount)
         parseBikeDataFrame(packet)
     }
 
@@ -580,44 +587,24 @@ object SuzukiBlePoller {
 
         val speedKmh = parseAsciiDigits(frame, 2, 3) ?: return
         val odoKm = parseAsciiDigits(frame, 5, 6) ?: return
+        val tripATenths = parseAsciiDigits(frame, 11, 6) ?: 0
 
         val fuelRaw = frame[24].toInt() and 0xFF
-        val fuelBars = if (fuelRaw in '0'.code..('0'.code + 6)) fuelRaw - '0'.code else 5
+        val fuelBars = when {
+            fuelRaw in '0'.code..('0'.code + 6) -> fuelRaw - '0'.code
+            fuelRaw in 0..6 -> fuelRaw
+            else -> -1
+        }
 
         val tempRaw = frame[25].toInt() and 0xFF
         val engineTempC = if (tempRaw != 0xFF) tempRaw else -1
 
-        pushToHudData(speedKmh, engineTempC, fuelBars, odoKm)
-    }
-
-    private fun pushToHudData(speedKmh: Int, engineTempC: Int, fuelBars: Int, odometerKm: Int) {
-        try {
-            val cls = Class.forName("com.vstrom.hud.HudData")
-            val instance = cls.declaredFields.firstOrNull { it.name == "INSTANCE" }
-                ?.apply { isAccessible = true }?.get(null) ?: return
-
-            fun setIntField(vararg names: String, value: Int) {
-                for (n in names) {
-                    val f = cls.declaredFields.firstOrNull { it.name.equals(n, ignoreCase = true) } ?: continue
-                    f.isAccessible = true
-                    val cur = f.get(instance)
-                    if (cur is MutableStateFlow<*>) {
-                        @Suppress("UNCHECKED_CAST")
-                        (cur as? MutableStateFlow<Int>)?.tryEmit(value)
-                    } else if (f.type == Int::class.javaPrimitiveType || f.type == Int::class.java) {
-                        f.setInt(instance, value)
-                    }
-                }
-            }
-
-            setIntField("speed", "speedKmh", "clusterSpeed", value = speedKmh)
-            if (engineTempC >= 0) {
-                setIntField("engineTemp", "engineTempC", "coolantTemp", "oilTemp", value = engineTempC)
-            }
-            setIntField("fuel", "fuelBars", "fuelLevel", value = fuelBars)
-            setIntField("odo", "odometer", "odometerKm", value = odometerKm)
-        } catch (_: Exception) {
-        }
+        liveSpeedKmh = speedKmh
+        liveOdoKm = odoKm
+        liveTripAKm = tripATenths / 10.0
+        liveFuelBars = fuelBars
+        liveEngineTempC = engineTempC
+        hasLiveData = true
     }
 
     fun registerIgnitionBackgroundScan(context: Context) {
@@ -665,6 +652,8 @@ object SuzukiBlePoller {
         currentFrame = null
         rejectedCount = 0
         packetsVerified = false
+        hasLiveData = false
+        rxPacketCount = 0
         discoveryStarted = false
         closeGatt()
     }
