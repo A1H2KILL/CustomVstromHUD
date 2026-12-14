@@ -33,7 +33,8 @@ import kotlinx.coroutines.launch
 object ZukiHudBinder {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val uiHandler = Handler(Looper.getMainLooper())
-    private var stateCollectJob: Job? = null
+    private var bleCollectJob: Job? = null
+    private var obdCollectJob: Job? = null
 
     private fun applyBrightness(activity: Activity, mode: Int, ambientLux: Float? = null) {
         val lp = activity.window.attributes
@@ -73,6 +74,7 @@ object ZukiHudBinder {
         } else {
             SuzukiBlePoller.init(activity)
             SuzukiBlePoller.startScan(activity, autoConnectIfSaved = true)
+            Obd2Manager.autoConnectIfEnabled(activity)
         }
     }
 
@@ -109,18 +111,20 @@ object ZukiHudBinder {
             )
             cockpitView.requestFocus()
 
-            // Minimal 3-pill top HUD bar (uncluttered cockpit)
+            // Minimal 4-pill top HUD bar (BLE • OBD2 • THEME • MENU)
             val topBar = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(12, 8, 12, 4)
             }
 
-            val zukiPill = makePill(activity, "ZUKI SCAN...", 0xFF38BDF8.toInt())
+            val zukiPill = makePill(activity, "BLE SCAN...", 0xFF38BDF8.toInt())
+            val obdPill = makePill(activity, "OBD: OFF", 0xFF94A3B8.toInt())
             val themePill = makePill(activity, cockpitView.currentTheme.label, 0xFFE2E8F0.toInt())
             val menuPill = makePill(activity, "MENU ☰", 0xFF00E5FF.toInt())
 
             topBar.addView(zukiPill)
+            topBar.addView(obdPill)
             topBar.addView(themePill)
             topBar.addView(menuPill)
 
@@ -131,7 +135,6 @@ object ZukiHudBinder {
             )
             content.addView(topBar, barLp)
 
-            // 5-Tab Automotive Command Center Overlay
             val menuOverlay = TouringMenuOverlay(
                 activity = activity,
                 cockpitView = cockpitView,
@@ -149,7 +152,6 @@ object ZukiHudBinder {
                 )
             )
 
-            // USB Ignition Off sleep countdown banner
             val sleepBanner = TextView(activity).apply {
                 visibility = View.GONE
                 textSize = 13f
@@ -188,9 +190,10 @@ object ZukiHudBinder {
                     } else {
                         sleepBanner.visibility = View.GONE
                         inUsbSleep = true
-                        menuOverlay.visibility = View.GONE
+                        menuOverlay.hideMenu()
                         cockpitView.setRenderPaused(true)
                         SuzukiBlePoller.enterUsbSleepMode()
+                        Obd2Manager.disconnect()
                         try {
                             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             val lp = activity.window.attributes
@@ -223,6 +226,7 @@ object ZukiHudBinder {
                         cockpitView.setRenderPaused(false)
                     }
                     SuzukiBlePoller.exitUsbSleepMode(activity)
+                    Obd2Manager.autoConnectIfEnabled(activity)
                 }
             }
 
@@ -261,6 +265,11 @@ object ZukiHudBinder {
                 }
             }
 
+            obdPill.setOnClickListener {
+                cockpitView.setRenderPaused(true)
+                menuOverlay.showMenu(tabIndex = 1)
+            }
+
             themePill.setOnClickListener {
                 val next = cockpitView.cycleTheme()
                 themePill.text = next.label
@@ -288,8 +297,10 @@ object ZukiHudBinder {
                 }
                 override fun onActivityDestroyed(a: Activity) {
                     if (a === activity) {
-                        stateCollectJob?.cancel()
+                        bleCollectJob?.cancel()
+                        obdCollectJob?.cancel()
                         uiHandler.removeCallbacks(sleepTick)
+                        Obd2Manager.disconnect()
                         try { activity.unregisterReceiver(usbPowerReceiver) } catch (_: Exception) {}
                         activity.application.unregisterActivityLifecycleCallbacks(this)
                     }
@@ -301,16 +312,16 @@ object ZukiHudBinder {
             }
             activity.application.registerActivityLifecycleCallbacks(lifecycleCb)
 
-            stateCollectJob?.cancel()
-            stateCollectJob = scope.launch {
+            bleCollectJob?.cancel()
+            bleCollectJob = scope.launch {
                 SuzukiBlePoller.state.collect { bleState ->
                     when (bleState) {
                         is ClusterBleState.Idle -> {
-                            zukiPill.text = "ZUKI IDLE"
+                            zukiPill.text = "BLE IDLE"
                             zukiPill.setTextColor(0xFF94A3B8.toInt())
                         }
                         is ClusterBleState.Scanning -> {
-                            zukiPill.text = "ZUKI SCAN..."
+                            zukiPill.text = "BLE SCAN..."
                             zukiPill.setTextColor(0xFF38BDF8.toInt())
                         }
                         is ClusterBleState.Available -> {
@@ -318,16 +329,40 @@ object ZukiHudBinder {
                             zukiPill.setTextColor(0xFFF59E0B.toInt())
                         }
                         is ClusterBleState.Connecting -> {
-                            zukiPill.text = "LINKING " + bleState.name
+                            zukiPill.text = "LINKING..."
                             zukiPill.setTextColor(0xFFF59E0B.toInt())
                         }
                         is ClusterBleState.Connected -> {
-                            zukiPill.text = "LIVE " + bleState.name
+                            zukiPill.text = "BLE LIVE #" + SuzukiBlePoller.rxPacketCount
                             zukiPill.setTextColor(0xFF10B981.toInt())
                         }
                         is ClusterBleState.Error -> {
                             zukiPill.text = bleState.message
                             zukiPill.setTextColor(0xFFEF4444.toInt())
+                        }
+                    }
+                }
+            }
+
+            obdCollectJob?.cancel()
+            obdCollectJob = scope.launch {
+                Obd2Manager.state.collect { obdState ->
+                    when (obdState) {
+                        is Obd2State.Idle -> {
+                            obdPill.text = "OBD: OFF"
+                            obdPill.setTextColor(0xFF94A3B8.toInt())
+                        }
+                        is Obd2State.Connecting -> {
+                            obdPill.text = "OBD LINK..."
+                            obdPill.setTextColor(0xFFF59E0B.toInt())
+                        }
+                        is Obd2State.Connected -> {
+                            obdPill.text = "OBD2 LIVE"
+                            obdPill.setTextColor(0xFF10B981.toInt())
+                        }
+                        is Obd2State.Error -> {
+                            obdPill.text = obdState.message
+                            obdPill.setTextColor(0xFFEF4444.toInt())
                         }
                     }
                 }
@@ -340,7 +375,7 @@ object ZukiHudBinder {
             text = label
             textSize = 11f
             setTextColor(color)
-            setPadding(18, 9, 18, 9)
+            setPadding(16, 9, 16, 9)
             background = GradientDrawable().apply {
                 setColor(0xDD080D18.toInt())
                 cornerRadius = 32f

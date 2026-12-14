@@ -14,6 +14,7 @@ object ThermalAlertManager {
     @Volatile private var ttsReady: Boolean = false
     private var lastWarmAlertMs: Long = 0L
     private var lastHotAlertMs: Long = 0L
+    private var lastVoltAlertMs: Long = 0L
     private var lowFuelSpoken: Boolean = false
     private var seenColdEngine: Boolean = false
     private var warmUpSpoken: Boolean = false
@@ -69,6 +70,21 @@ object ThermalAlertManager {
         }
     }
 
+    fun checkVoltage(context: Context?, volts: Float, rpm: Int) {
+        if (context == null || !TouringSettings.audioAlertsEnabled || !TouringSettings.voltageAlertsEnabled) return
+        if (rpm < 1100 || volts < 8.5f) return
+        val now = System.currentTimeMillis()
+        if ((now - lastVoltAlertMs) < 120_000L) return
+
+        if (volts < 12.2f) {
+            lastVoltAlertMs = now
+            speak(context, String.format(Locale.US, "Warning! Low battery charging voltage, %.1f volts", volts))
+        } else if (volts > 15.0f) {
+            lastVoltAlertMs = now
+            speak(context, String.format(Locale.US, "Warning! High battery voltage, %.1f volts", volts))
+        }
+    }
+
     fun speakStatusSummary(context: Context, speedKmh: Int, tempC: Int, fuelBars: Int) {
         val tempPart = if (tempC > 0) "Oil " + tempC + " degrees" else "Oil temp waiting"
         val fuelPart = if (fuelBars >= 0) {
@@ -77,7 +93,12 @@ object ThermalAlertManager {
         } else {
             "Fuel waiting"
         }
-        speak(context, "Speed " + speedKmh + ". " + tempPart + ". " + fuelPart)
+        val voltPart = if (Obd2Manager.isLive && Obd2Manager.liveVoltage > 8f) {
+            String.format(Locale.US, ". Battery %.1f volts", Obd2Manager.liveVoltage)
+        } else {
+            ""
+        }
+        speak(context, "Speed " + speedKmh + ". " + tempPart + ". " + fuelPart + voltPart)
     }
 
     fun speak(context: Context, message: String) {

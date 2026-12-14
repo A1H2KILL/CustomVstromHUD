@@ -5,10 +5,13 @@ import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -23,10 +26,22 @@ class TouringMenuOverlay(
     private val onClosed: () -> Unit
 ) : FrameLayout(activity) {
 
-    private val tabs = arrayOf("RIDE", "NAV", "SERVICE", "ALERTS", "SYSTEM")
+    private val tabs = arrayOf("RIDE", "OBD2", "NAV", "SERVICE", "ALERTS", "SYSTEM")
     private var activeTab = 0
     private val tabButtons = ArrayList<TextView>()
     private val bodyContainer: LinearLayout
+    private val handler = Handler(Looper.getMainLooper())
+    private var obdLiveTextView: TextView? = null
+    private var obdDtcTextView: TextView? = null
+
+    private val obdLiveRefresh = object : Runnable {
+        override fun run() {
+            if (visibility != View.VISIBLE || activeTab != 1) return
+            obdLiveTextView?.text = buildObdLiveMetricsString()
+            obdDtcTextView?.text = Obd2Manager.dtcScanStatus
+            handler.postDelayed(this, 500L)
+        }
+    }
 
     private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
 
@@ -43,20 +58,22 @@ class TouringMenuOverlay(
                 cornerRadius = dp(18).toFloat()
                 setStroke(dp(2), 0xFF1E293B.toInt())
             }
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
         }
 
         val cardLp = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply {
-            setMargins(dp(18), dp(12), dp(18), dp(12))
+            setMargins(dp(14), dp(10), dp(14), dp(10))
         }
         addView(card, cardLp)
 
-        // Header bar with 5 tabs + CLOSE button
         val header = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        val tabScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+        }
         val tabStrip = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -66,9 +83,9 @@ class TouringMenuOverlay(
             val idx = i
             val btn = TextView(activity).apply {
                 text = tabs[idx]
-                textSize = 12f
+                textSize = 11.5f
                 typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setPadding(dp(12), dp(8), dp(12), dp(8))
                 setOnClickListener {
                     activeTab = idx
                     refreshTabs()
@@ -78,29 +95,28 @@ class TouringMenuOverlay(
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
+            ).apply { marginEnd = dp(6) }
             tabStrip.addView(btn, lp)
             tabButtons.add(btn)
         }
+        tabScroll.addView(tabStrip)
 
-        val spacer = View(activity)
         val closeBtn = makeActionChip("CLOSE ✕", 0xFFEF4444.toInt(), 0xFF2A0C12.toInt()) {
             hideMenu()
         }
 
-        header.addView(tabStrip)
-        header.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
+        header.addView(tabScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
         header.addView(closeBtn)
         card.addView(header)
 
-        // Divider
         val div = View(activity).apply { setBackgroundColor(0xFF1E293B.toInt()) }
         card.addView(div, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-            topMargin = dp(10)
-            bottomMargin = dp(10)
+            topMargin = dp(8)
+            bottomMargin = dp(8)
         })
 
-        // Scrollable tab content area
         val scroll = ScrollView(activity).apply { isFillViewport = true }
         bodyContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -121,8 +137,14 @@ class TouringMenuOverlay(
     }
 
     fun hideMenu() {
+        handler.removeCallbacks(obdLiveRefresh)
         visibility = View.GONE
         onClosed()
+    }
+
+    override fun onDetachedFromWindow() {
+        handler.removeCallbacks(obdLiveRefresh)
+        super.onDetachedFromWindow()
     }
 
     private fun refreshTabs() {
@@ -138,13 +160,17 @@ class TouringMenuOverlay(
     }
 
     private fun renderActiveTab() {
+        handler.removeCallbacks(obdLiveRefresh)
+        obdLiveTextView = null
+        obdDtcTextView = null
         bodyContainer.removeAllViews()
         when (activeTab) {
             0 -> buildRideTab()
-            1 -> buildNavTab()
-            2 -> buildServiceTab()
-            3 -> buildAlertsTab()
-            4 -> buildSystemTab()
+            1 -> buildObd2Tab()
+            2 -> buildNavTab()
+            3 -> buildServiceTab()
+            4 -> buildAlertsTab()
+            5 -> buildSystemTab()
         }
     }
 
@@ -185,10 +211,14 @@ class TouringMenuOverlay(
         val best60 = if (MaintenanceAndTripManager.best0to60Sec > 0f) String.format(Locale.US, "%.2fs", MaintenanceAndTripManager.best0to60Sec) else "--"
         val last100 = if (MaintenanceAndTripManager.last0to100Sec > 0f) String.format(Locale.US, "%.2fs", MaintenanceAndTripManager.last0to100Sec) else "--"
         val best100 = if (MaintenanceAndTripManager.best0to100Sec > 0f) String.format(Locale.US, "%.2fs", MaintenanceAndTripManager.best0to100Sec) else "--"
+        val lastRoll = if (MaintenanceAndTripManager.last40to100Sec > 0f) String.format(Locale.US, "%.2fs", MaintenanceAndTripManager.last40to100Sec) else "--"
+        val bestRoll = if (MaintenanceAndTripManager.best40to100Sec > 0f) String.format(Locale.US, "%.2fs", MaintenanceAndTripManager.best40to100Sec) else "--"
 
         addSectionCard(
-            "0–60 / 0–100 LAUNCH TIMER  (State: " + MaintenanceAndTripManager.launchState + ")",
-            "0–60 km/h:  Last $last60   |   Best $best60\n0–100 km/h: Last $last100   |   Best $best100\nStops at 0 km/h for 1.2s to auto-arm."
+            "PERFORMANCE TIMERS  (Launch: " + MaintenanceAndTripManager.launchState + ")",
+            "0–60 km/h:   Last $last60   |   Best $best60\n" +
+                "0–100 km/h:  Last $last100   |   Best $best100\n" +
+                "40–100 Pull: Last $lastRoll   |   Best $bestRoll"
         ) { card ->
             val row = makeButtonRow()
             row.addView(makeActionChip("CLEAR BEST TIMES", 0xFF94A3B8.toInt()) {
@@ -199,6 +229,94 @@ class TouringMenuOverlay(
         }
 
         addSectionCard("RECENT RIDES", MaintenanceAndTripManager.getRideHistory(activity))
+    }
+
+    private fun buildObdLiveMetricsString(): String {
+        val stateLabel = when (val s = Obd2Manager.state.value) {
+            is Obd2State.Connected -> "CONNECTED (" + s.name + ")  •  " + String.format(Locale.US, "%.1f Hz", Obd2Manager.pollHz)
+            is Obd2State.Connecting -> "CONNECTING (" + s.name + ")..."
+            is Obd2State.Error -> "ERROR: " + s.message
+            else -> "DISCONNECTED"
+        }
+        val vStr = if (Obd2Manager.liveVoltage > 5f) String.format(Locale.US, "%.1fV", Obd2Manager.liveVoltage) else "--"
+        val tempStr = if (Obd2Manager.liveTempC > 0) Obd2Manager.liveTempC.toString() + "°C" else "--"
+        val iatStr = if (Obd2Manager.liveIatC > -50) Obd2Manager.liveIatC.toString() + "°C" else "--"
+        val ignStr = if (!Obd2Manager.liveTimingDeg.isNaN()) String.format(Locale.US, "%.1f°", Obd2Manager.liveTimingDeg) else "--"
+        val stftStr = if (!Obd2Manager.liveStftPct.isNaN()) String.format(Locale.US, "%+.1f%%", Obd2Manager.liveStftPct) else "--"
+        val ltftStr = if (!Obd2Manager.liveLtftPct.isNaN()) String.format(Locale.US, "%+.1f%%", Obd2Manager.liveLtftPct) else "--"
+
+        return "Status: $stateLabel\n" +
+            "RPM: ${Obd2Manager.liveRpm}   |   ECU Speed: ${Obd2Manager.liveSpeedKmh} km/h   |   TPS: ${Obd2Manager.liveTpsPct}%\n" +
+            "Load: ${Obd2Manager.liveLoadPct}%   |   Volts: $vStr   |   ECU Temp: $tempStr   |   IAT: $iatStr\n" +
+            "Timing Adv: $ignStr   |   STFT: $stftStr   |   LTFT: $ltftStr"
+    }
+
+    private fun buildObd2Tab() {
+        val savedDev = if (TouringSettings.obdDeviceName.isNotBlank()) {
+            TouringSettings.obdDeviceName + " (" + TouringSettings.obdMacAddress + ")"
+        } else {
+            "Not selected — pair ELM327 in Android BT first"
+        }
+
+        addSectionCard("ELM327 OBD2 ADAPTER (ISO 15765-4 CAN 500K)", "Saved Adapter: " + savedDev) { card ->
+            val row = makeButtonRow()
+            row.addView(makeActionChip("PICK ELM327", 0xFF38BDF8.toInt()) {
+                showObdPickerDialog()
+            })
+            row.addView(makeActionChip("CONNECT", 0xFF10B981.toInt()) {
+                Obd2Manager.connect(activity)
+                Toast.makeText(activity, "Connecting to ELM327...", Toast.LENGTH_SHORT).show()
+            })
+            row.addView(makeActionChip("DISCONNECT", 0xFFF59E0B.toInt()) {
+                Obd2Manager.disconnect()
+            })
+            row.addView(makeToggleChip("AUTO-CONNECT", TouringSettings.obdAutoConnect) {
+                TouringSettings.setObdAutoConnect(activity, !TouringSettings.obdAutoConnect)
+                renderActiveTab()
+            })
+            card.addView(row)
+        }
+
+        obdLiveTextView = addSectionCard("LIVE ECU TELEMETRY & AFR FUEL TRIMS", buildObdLiveMetricsString())
+
+        obdDtcTextView = addSectionCard("ECU FAULT CODE SCANNER (MODE 03 / 04)", Obd2Manager.dtcScanStatus) { card ->
+            val row = makeButtonRow()
+            row.addView(makeActionChip("SCAN FAULT CODES", 0xFF38BDF8.toInt()) {
+                Obd2Manager.requestReadDtcs()
+            })
+            row.addView(makeActionChip("CLEAR DTC / MIL", 0xFFEF4444.toInt(), 0xFF2A0C12.toInt()) {
+                AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Clear Engine Fault Codes?")
+                    .setMessage("Sends OBD2 Mode 04 to reset stored DTCs and turn off the Check Engine Light. Engine should be OFF with ignition ON.")
+                    .setPositiveButton("Clear Codes") { _, _ ->
+                        Obd2Manager.requestClearDtcs()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            })
+            card.addView(row)
+        }
+
+        handler.postDelayed(obdLiveRefresh, 500L)
+    }
+
+    private fun showObdPickerDialog() {
+        val paired = Obd2Manager.getPairedDevices(activity)
+        if (paired.isEmpty()) {
+            Toast.makeText(activity, "No paired Bluetooth devices found. Pair ELM327 in Android Bluetooth settings first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val labels = paired.map { it.first + "  (" + it.second + ")" }.toTypedArray()
+        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Select Paired ELM327 Adapter")
+            .setItems(labels) { _, idx ->
+                val chosen = paired[idx]
+                TouringSettings.setObdDevice(activity, chosen.second, chosen.first)
+                Obd2Manager.connect(activity, chosen.second, chosen.first)
+                renderActiveTab()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun buildNavTab() {
@@ -245,8 +363,7 @@ class TouringMenuOverlay(
             row.addView(makeActionChip("EDIT RIDER NAME", 0xFF38BDF8.toInt()) {
                 promptRiderName()
             })
-            val speedOpts = intArrayOf(0, 80, 100, 120)
-            for (s in speedOpts) {
+            for (s in intArrayOf(0, 80, 100, 120)) {
                 val lbl = if (s == 0) "ALERT OFF" else "${s} KM/H"
                 row.addView(makeToggleChip(lbl, TouringSettings.clusterSpeedAlertKmh == s) {
                     TouringSettings.setClusterSpeedAlertKmh(activity, s)
@@ -264,7 +381,7 @@ class TouringMenuOverlay(
 
         addSectionCard(
             "ODOMETER MAINTENANCE TRACKER  (Live ODO: " + odo + " km)",
-            "Tap MARK SERVICED after completing maintenance to reset from current ODO."
+            "Tap SERVICED after maintenance to reset countdown from current ODO."
         ) { card ->
             for (st in items) {
                 val used = (st.intervalKm - st.remainingKm).coerceIn(0, st.intervalKm)
@@ -336,15 +453,19 @@ class TouringMenuOverlay(
     private fun buildAlertsTab() {
         addSectionCard(
             "HELMET INTERCOM AUDIO ALERTS (TTS)",
-            "Ducks music over Bluetooth intercom for oil temp, warm-up, and low fuel alerts."
+            "Ducks music over Bluetooth intercom for oil temp, warm-up, low fuel, and battery voltage alerts."
         ) { card ->
             val row = makeButtonRow()
             row.addView(makeToggleChip("VOICE ALERTS", TouringSettings.audioAlertsEnabled) {
                 TouringSettings.setAudioAlertsEnabled(activity, !TouringSettings.audioAlertsEnabled)
                 renderActiveTab()
             })
-            row.addView(makeToggleChip("70°C WARM-UP CHIME", TouringSettings.warmUpAlertEnabled) {
+            row.addView(makeToggleChip("70°C WARM-UP", TouringSettings.warmUpAlertEnabled) {
                 TouringSettings.setWarmUpAlertEnabled(activity, !TouringSettings.warmUpAlertEnabled)
+                renderActiveTab()
+            })
+            row.addView(makeToggleChip("VOLT ALERTS", TouringSettings.voltageAlertsEnabled) {
+                TouringSettings.setVoltageAlertsEnabled(activity, !TouringSettings.voltageAlertsEnabled)
                 renderActiveTab()
             })
             row.addView(makeActionChip("TEST VOICE", 0xFF38BDF8.toInt()) {
@@ -429,7 +550,7 @@ class TouringMenuOverlay(
 
         addSectionCard(
             "USB IGNITION AUTO-SLEEP & DISPLAY",
-            "Auto-sleeps when switched USB power cuts off. Brightness AUTO uses ambient light sensor."
+            "Auto-sleeps BLE + OBD2 + GPS when switched USB power cuts off."
         ) { card ->
             val row1 = makeButtonRow()
             row1.addView(makeToggleChip("USB SLEEP", TouringSettings.usbSleepEnabled) {
@@ -461,8 +582,7 @@ class TouringMenuOverlay(
         }
 
         val diag = "BLE Packets RX: #" + SuzukiBlePoller.rxPacketCount +
-            "  |  Raw ?7: " + SuzukiBlePoller.liveSpeedKmh + " km/h, " +
-            SuzukiBlePoller.liveEngineTempC + "°C, " + SuzukiBlePoller.liveFuelBars + "/6 bars\n" +
+            "  |  OBD2: " + (if (Obd2Manager.isLive) String.format(Locale.US, "%.1f Hz", Obd2Manager.pollHz) else "OFFLINE") + "\n" +
             "BT Handlebar Remote: Vol+/Next = Cycle Theme  •  Vol-/Play = Speak Telemetry"
         addSectionCard("DIAGNOSTICS & OTA UPDATES", diag) { card ->
             val row = makeButtonRow()
@@ -496,7 +616,7 @@ class TouringMenuOverlay(
             .show()
     }
 
-    private fun addSectionCard(title: String, body: String, extra: ((LinearLayout) -> Unit)? = null) {
+    private fun addSectionCard(title: String, body: String, extra: ((LinearLayout) -> Unit)? = null): TextView {
         val box = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -526,6 +646,7 @@ class TouringMenuOverlay(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
+        return bodyTv
     }
 
     private fun makeButtonRow(): LinearLayout = LinearLayout(activity).apply {

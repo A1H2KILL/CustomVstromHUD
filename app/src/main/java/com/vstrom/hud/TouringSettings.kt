@@ -29,6 +29,12 @@ object TouringSettings {
     @Volatile var gpsEnabled: Boolean = true
     @Volatile var mapsNavForwardEnabled: Boolean = true
 
+    // OBD2 ELM327 settings
+    @Volatile var obdAutoConnect: Boolean = true
+    @Volatile var obdMacAddress: String = ""
+    @Volatile var obdDeviceName: String = ""
+    @Volatile var voltageAlertsEnabled: Boolean = true
+
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -51,6 +57,10 @@ object TouringSettings {
         audioAlertsEnabled = p.getBoolean("audio_alerts", true)
         gpsEnabled = p.getBoolean("gps_enabled", true)
         mapsNavForwardEnabled = p.getBoolean("maps_nav_forward", true)
+        obdAutoConnect = p.getBoolean("obd_auto_connect", true)
+        obdMacAddress = p.getString("obd_mac", "") ?: ""
+        obdDeviceName = p.getString("obd_name", "") ?: ""
+        voltageAlertsEnabled = p.getBoolean("voltage_alerts", true)
         loaded = true
     }
 
@@ -147,5 +157,24 @@ object TouringSettings {
     fun setMapsNavForward(context: Context, enabled: Boolean) {
         mapsNavForwardEnabled = enabled
         prefs(context).edit().putBoolean("maps_nav_forward", enabled).apply()
+    }
+
+    fun setObdAutoConnect(context: Context, enabled: Boolean) {
+        obdAutoConnect = enabled
+        prefs(context).edit().putBoolean("obd_auto_connect", enabled).apply()
+    }
+
+    fun setObdDevice(context: Context, mac: String, name: String) {
+        obdMacAddress = mac
+        obdDeviceName = name
+        prefs(context).edit()
+            .putString("obd_mac", mac)
+            .putString("obd_name", name)
+            .apply()
+    }
+
+    fun setVoltageAlertsEnabled(context: Context, enabled: Boolean) {
+        voltageAlertsEnabled = enabled
+        prefs(context).edit().putBoolean("voltage_alerts", enabled).apply()
     }
 }

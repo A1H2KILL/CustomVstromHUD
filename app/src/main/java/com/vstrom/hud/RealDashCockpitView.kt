@@ -44,6 +44,7 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
                 dispSpeed = 0f
                 dispGpsSpeed = -1f
                 dispRpm = 0f
+                dispTps = 0f
                 dispTemp = 0f
                 dispFuel = 0f
                 dispOdo = 0
@@ -56,9 +57,10 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     private var dispRpm = 0f
     private var dispSpeed = 0f
     private var dispGpsSpeed = -1f
+    private var dispTps = 0f
     private var dispTemp = 0f
     private var dispFuel = 0f
-    private var dispVolt = 14.1f
+    private var dispVolt = 0f
     private var dispLean = 0f
     private var rawSensorLeanDeg = 0f
     private var sensorLeanDeg = 0f
@@ -78,7 +80,6 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     private var renderPaused = false
     private var sensorActive = false
 
-    // Cached formatted strings (avoids per-frame String.format allocations)
     private var cachedSpeedInt = -999
     private var cachedSpeedStr = "0"
     private var cachedTempInt = -999
@@ -86,6 +87,8 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     private var cachedTripTenths = -999
     private var cachedTripStr = "0.0 KM"
     private var cachedTripShort = "TRIP 0.0"
+    private var cachedVoltTenths = -999
+    private var cachedVoltStr = "--.- V"
 
     private var hudInstance: Any? = null
     private var fSpeed: Field? = null
@@ -214,7 +217,7 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
 
             updateTelemetryPhysics(dt)
 
-            val isActive = demoMode || dispSpeed > 1.5f || dispRpm > 500f
+            val isActive = demoMode || dispSpeed > 1.5f || dispRpm > 500f || Obd2Manager.isLive
             val nowMs = SystemClock.uptimeMillis()
             val hash = computeVisualHash()
             val forceHeartbeat = (nowMs - lastDrawMs) >= 1000L
@@ -245,8 +248,10 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     private fun computeVisualHash(): Int {
         var h = dispSpeed.roundToInt()
         h = 31 * h + (dispRpm / 100f).roundToInt()
+        h = 31 * h + dispTps.roundToInt()
         h = 31 * h + dispTemp.roundToInt()
         h = 31 * h + dispFuel.roundToInt()
+        h = 31 * h + (dispVolt * 10f).roundToInt()
         h = 31 * h + dispLean.roundToInt()
         h = 31 * h + dispOdo
         h = 31 * h + (if (MapsNavState.active) MapsNavState.lastUpdateMs.toInt() else 0)
@@ -596,36 +601,41 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     }
 
     private fun updateTelemetryPhysics(dt: Float) {
-        val alpha = 1f - exp(-12f * dt)
+        val alpha = 1f - exp(-14f * dt)
 
         if (demoMode) {
             val t = ((SystemClock.uptimeMillis() - demoStartMs) % 14000L) / 1000f
             val targetRpm: Float
             val targetSpeed: Float
+            val targetTps: Float
             val gear: String
             when {
                 t < 3.2f -> {
                     val p = t / 3.2f
                     targetRpm = 1600f + p * 8300f
                     targetSpeed = p * 54f
+                    targetTps = 25f + p * 75f
                     gear = "1"
                 }
                 t < 6.4f -> {
                     val p = (t - 3.2f) / 3.2f
                     targetRpm = 6200f + p * 3700f
                     targetSpeed = 54f + p * 34f
+                    targetTps = 88f
                     gear = "2"
                 }
                 t < 9.8f -> {
                     val p = (t - 6.4f) / 3.4f
                     targetRpm = 6800f + p * 3300f
                     targetSpeed = 88f + p * 36f
+                    targetTps = 95f
                     gear = "3"
                 }
                 else -> {
                     val p = (t - 9.8f) / 4.2f
                     targetRpm = 9800f - p * 6500f
                     targetSpeed = 124f - p * 82f
+                    targetTps = 5f
                     gear = if (p < 0.5f) "4" else "2"
                 }
             }
@@ -634,6 +644,7 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
 
             dispRpm += (targetRpm - dispRpm) * alpha
             dispSpeed += (targetSpeed - dispSpeed) * alpha
+            dispTps += (targetTps - dispTps) * alpha
             dispGpsSpeed = (dispSpeed * 0.94f).coerceAtLeast(0f)
             dispLean += (targetLean - dispLean) * alpha
             dispTemp += (targetTemp - dispTemp) * alpha
@@ -642,29 +653,49 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
             dispOdo = 4326
             dispGear = gear
         } else {
+            val obdLive = Obd2Manager.isLive && (System.currentTimeMillis() - Obd2Manager.lastFrameMs) < 3500L
             val zukiLive = SuzukiBlePoller.hasLiveData
             val gpsFresh = TouringSettings.gpsEnabled &&
                 SuzukiBlePoller.liveGpsSpeedKmh >= 0f &&
                 (System.currentTimeMillis() - SuzukiBlePoller.lastGpsFixMs) < 5000L
             dispGpsSpeed = if (gpsFresh) SuzukiBlePoller.liveGpsSpeedKmh else -1f
 
-            val rawSpeed = if (zukiLive) {
-                SuzukiBlePoller.getPredictedBikeSpeedKmh()
-            } else {
-                readNumberField(fSpeed, 0f).coerceIn(0f, 220f)
+            // Speed priority: OBD2 ECU (10+ Hz) -> 5s Cluster BLE Predictor -> Fallback
+            val rawSpeed = when {
+                obdLive -> Obd2Manager.liveSpeedKmh.toFloat()
+                zukiLive -> SuzukiBlePoller.getPredictedBikeSpeedKmh()
+                else -> readNumberField(fSpeed, 0f).coerceIn(0f, 220f)
             }
-            val rawRpm = readNumberField(fRpm, 0f).coerceIn(0f, MAX_RPM)
-            val rawTemp = if (zukiLive && SuzukiBlePoller.liveEngineTempC >= 0) {
-                SuzukiBlePoller.liveEngineTempC.toFloat()
+
+            // RPM priority: True OBD2 crank RPM -> speed estimate
+            val rawRpm = if (obdLive) {
+                Obd2Manager.liveRpm.toFloat().coerceIn(0f, MAX_RPM)
             } else {
-                readNumberField(fTemp, dispTemp).coerceIn(0f, 150f)
+                val r = readNumberField(fRpm, 0f).coerceIn(0f, MAX_RPM)
+                if (r > 100f) r else if (rawSpeed > 2f) (1600f + rawSpeed * 64f).coerceIn(1500f, 10200f) else 0f
             }
+
+            val rawTps = if (obdLive) Obd2Manager.liveTpsPct.toFloat() else 0f
+
+            // Temp priority: OBD2 ECU 0105 -> Cluster BLE byte 25
+            val rawTemp = when {
+                obdLive && Obd2Manager.liveTempC > 0 -> Obd2Manager.liveTempC.toFloat()
+                zukiLive && SuzukiBlePoller.liveEngineTempC >= 0 -> SuzukiBlePoller.liveEngineTempC.toFloat()
+                else -> readNumberField(fTemp, dispTemp).coerceIn(0f, 150f)
+            }
+
             val rawFuel = if (zukiLive && SuzukiBlePoller.liveFuelBars >= 0) {
                 SuzukiBlePoller.liveFuelBars.toFloat()
             } else {
                 readNumberField(fFuel, dispFuel).coerceIn(0f, 6f)
             }
-            val rawVolt = readNumberField(fVolt, dispVolt).coerceIn(9f, 16.5f)
+
+            val rawVolt = if (obdLive && Obd2Manager.liveVoltage > 8f) {
+                Obd2Manager.liveVoltage
+            } else {
+                readNumberField(fVolt, 0f)
+            }
+
             val rawOdo = if (zukiLive && SuzukiBlePoller.liveOdoKm > 0) {
                 SuzukiBlePoller.liveOdoKm
             } else {
@@ -673,31 +704,28 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
             val hudLean = readNumberField(fLean, Float.NaN)
             val targetLean = if (!hudLean.isNaN()) hudLean else sensorLeanDeg
 
-            val effectiveRpm = if (rawRpm > 100f) {
-                rawRpm
-            } else if (rawSpeed > 2f) {
-                (1600f + rawSpeed * 64f).coerceIn(1500f, 10200f)
-            } else {
-                0f
-            }
-
             dispSpeed += (rawSpeed - dispSpeed) * alpha
-            dispRpm += (effectiveRpm - dispRpm) * alpha
+            dispRpm += (rawRpm - dispRpm) * alpha
+            dispTps += (rawTps - dispTps) * alpha
             dispTemp += (rawTemp - dispTemp) * alpha
             dispFuel += (rawFuel - dispFuel) * alpha
-            dispVolt += (rawVolt - dispVolt) * alpha
+            if (rawVolt > 0f) dispVolt += (rawVolt - dispVolt) * alpha else dispVolt = 0f
             dispLean += (targetLean - dispLean) * alpha
             if (rawOdo > 0) dispOdo = rawOdo
 
-            dispGear = estimateGear(dispSpeed, dispRpm)
+            dispGear = estimateVStromGear(dispSpeed, dispRpm)
             MaintenanceAndTripManager.onLeanSample(dispLean)
-            MaintenanceAndTripManager.onSpeedSample(context, if (gpsFresh) SuzukiBlePoller.liveGpsSpeedKmh else rawSpeed)
+            val perfSpeed = when {
+                obdLive -> Obd2Manager.liveSpeedKmh.toFloat()
+                gpsFresh -> SuzukiBlePoller.liveGpsSpeedKmh
+                else -> rawSpeed
+            }
+            MaintenanceAndTripManager.onSpeedSample(context, perfSpeed, dispRpm.roundToInt())
         }
 
         if (dispLean < -peakLeftLean) peakLeftLean = -dispLean
         if (dispLean > peakRightLean) peakRightLean = dispLean
 
-        // Refresh cached strings only when rounded values actually change
         val spInt = dispSpeed.roundToInt()
         if (spInt != cachedSpeedInt) {
             cachedSpeedInt = spInt
@@ -715,18 +743,24 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
             cachedTripStr = fmt + " KM"
             cachedTripShort = "TRIP " + fmt
         }
+        val vTenths = (dispVolt * 10f).roundToInt()
+        if (vTenths != cachedVoltTenths) {
+            cachedVoltTenths = vTenths
+            cachedVoltStr = if (vTenths > 50) String.format(Locale.US, "%.1fV", vTenths / 10f) else "--.-V"
+        }
     }
 
-    private fun estimateGear(speedKmh: Float, rpm: Float): String {
+    // Calibrated to Suzuki V-Strom SX 250 6-speed ratios (~65 RPM per km/h in 6th)
+    private fun estimateVStromGear(speedKmh: Float, rpm: Float): String {
         if (speedKmh < 3f) return "N"
         if (rpm < 1200f) return "-"
         val ratio = rpm / speedKmh
         return when {
-            ratio > 155f -> "1"
-            ratio > 112f -> "2"
-            ratio > 88f -> "3"
-            ratio > 73f -> "4"
-            ratio > 62f -> "5"
+            ratio > 158f -> "1"
+            ratio > 115f -> "2"
+            ratio > 93f -> "3"
+            ratio > 79f -> "4"
+            ratio > 69f -> "5"
             else -> "6"
         }
     }
@@ -763,14 +797,16 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
             drawMapsNavBanner(canvas, wf, hf)
         }
 
-        // Show recent 0-60 / 0-100 launch result toast for 8 seconds after run
-        val launchRecent = MaintenanceAndTripManager.last0to60Sec > 0f &&
+        val launchRecent = (MaintenanceAndTripManager.last0to60Sec > 0f || MaintenanceAndTripManager.last40to100Sec > 0f) &&
             (System.currentTimeMillis() - MaintenanceAndTripManager.lastLaunchFinishMs) < 8000L
         if (!demoMode && launchRecent) {
-            val msg = if (MaintenanceAndTripManager.last0to100Sec > 0f) {
-                String.format(Locale.US, "0-60: %.2fs  •  0-100: %.2fs", MaintenanceAndTripManager.last0to60Sec, MaintenanceAndTripManager.last0to100Sec)
-            } else {
-                String.format(Locale.US, "0-60 KM/H: %.2fs", MaintenanceAndTripManager.last0to60Sec)
+            val msg = when {
+                MaintenanceAndTripManager.last0to100Sec > 0f ->
+                    String.format(Locale.US, "0-60: %.2fs  •  0-100: %.2fs", MaintenanceAndTripManager.last0to60Sec, MaintenanceAndTripManager.last0to100Sec)
+                MaintenanceAndTripManager.last40to100Sec > 0f ->
+                    String.format(Locale.US, "40-100 PULL: %.2fs", MaintenanceAndTripManager.last40to100Sec)
+                else ->
+                    String.format(Locale.US, "0-60 KM/H: %.2fs", MaintenanceAndTripManager.last0to60Sec)
             }
             drawBottomBadge(canvas, wf, hf, msg, launchBgPaint, 0xFF10B981.toInt(), Color.WHITE)
         } else if (!demoMode && dispSpeed < 2f && dispOdo > 0) {
@@ -824,6 +860,23 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
         canvas.drawText(msg, w * 0.5f, top + (bot - top) * 0.68f, labelTextPaint)
     }
 
+    private fun drawTpsStrip(canvas: Canvas, left: Float, top: Float, right: Float, bottom: Float) {
+        ledRect.set(left, top, right, bottom)
+        ledPaint.color = 0xFF162033.toInt()
+        canvas.drawRoundRect(ledRect, 5f, 5f, ledPaint)
+
+        val frac = (dispTps / 100f).coerceIn(0f, 1f)
+        if (frac > 0.01f) {
+            ledRect.set(left, top, left + (right - left) * frac, bottom)
+            ledPaint.color = when {
+                dispTps >= 80f -> 0xFFFF1744.toInt()
+                dispTps >= 50f -> 0xFFF59E0B.toInt()
+                else -> 0xFF00E5FF.toInt()
+            }
+            canvas.drawRoundRect(ledRect, 5f, 5f, ledPaint)
+        }
+    }
+
     private fun drawRealDashGtDynamic(canvas: Canvas, w: Float, h: Float) {
         val shiftRpm = TouringSettings.shiftRpm
         if (!MapsNavState.active) {
@@ -865,18 +918,30 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
         speedTextPaint.textSize = dialR * 0.36f
         canvas.drawText(cachedSpeedStr, cx, cy + dialR * 0.08f, speedTextPaint)
 
-        labelTextPaint.textSize = dialR * 0.075f
+        labelTextPaint.textSize = dialR * 0.072f
         labelTextPaint.color = 0xFF38BDF8.toInt()
-        val gtSub = if (dispGpsSpeed >= 0f) "KM/H  •  GPS " + dispGpsSpeed.roundToInt() else "KM/H  •  5S BLE"
-        canvas.drawText(gtSub, cx, cy + dialR * 0.21f, labelTextPaint)
+        val srcTag = when {
+            Obd2Manager.isLive -> "OBD2"
+            dispGpsSpeed >= 0f -> "GPS " + dispGpsSpeed.roundToInt()
+            else -> "5S BLE"
+        }
+        canvas.drawText("KM/H  •  " + srcTag, cx, cy + dialR * 0.21f, labelTextPaint)
 
         valueTextPaint.textSize = dialR * 0.14f
         valueTextPaint.color = if (dispGear == "N") 0xFF10B981.toInt() else 0xFFF59E0B.toInt()
         canvas.drawText("G " + dispGear, cx, cy + dialR * 0.36f, valueTextPaint)
 
-        labelTextPaint.textSize = dialR * 0.09f
+        labelTextPaint.textSize = dialR * 0.088f
         labelTextPaint.color = 0xFF94A3B8.toInt()
-        canvas.drawText(dispRpm.roundToInt().toString() + " RPM", cx, cy + dialR * 0.72f, labelTextPaint)
+        canvas.drawText(dispRpm.roundToInt().toString() + " RPM", cx, cy + dialR * 0.68f, labelTextPaint)
+
+        // Live Throttle Position (TPS) bar below RPM when OBD2 or Demo active
+        if (Obd2Manager.isLive || demoMode) {
+            drawTpsStrip(canvas, cx - dialR * 0.42f, cy + dialR * 0.74f, cx + dialR * 0.42f, cy + dialR * 0.80f)
+            labelTextPaint.textSize = dialR * 0.068f
+            labelTextPaint.color = 0xFF00E5FF.toInt()
+            canvas.drawText("TPS " + dispTps.roundToInt() + "%", cx, cy + dialR * 0.90f, labelTextPaint)
+        }
 
         drawLeftPodDynamic(canvas)
         drawRightPodDynamic(canvas)
@@ -994,13 +1059,22 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
 
         val midY = rightPodRect.top + rightPodRect.height() * 0.68f
         valueTextPaint.textSize = r * 0.38f
-        valueTextPaint.color = 0xFF10B981.toInt()
-        val tripText = if (SuzukiBlePoller.hasLiveData) cachedTripShort else String.format(Locale.US, "%.1f V", dispVolt)
-        canvas.drawText(tripText, cx, midY, valueTextPaint)
-
-        labelTextPaint.textSize = r * 0.21f
-        labelTextPaint.color = 0xFF94A3B8.toInt()
-        canvas.drawText("ODO " + dispOdo + " KM", cx, midY + r * 0.46f, labelTextPaint)
+        if (Obd2Manager.isLive || demoMode) {
+            valueTextPaint.color = when {
+                dispVolt in 1f..12.2f || dispVolt > 15.0f -> 0xFFFF1744.toInt()
+                else -> 0xFF10B981.toInt()
+            }
+            canvas.drawText(cachedVoltStr, cx, midY, valueTextPaint)
+            labelTextPaint.textSize = r * 0.19f
+            labelTextPaint.color = 0xFF94A3B8.toInt()
+            canvas.drawText(cachedTripShort + " • " + dispOdo + "K", cx, midY + r * 0.44f, labelTextPaint)
+        } else {
+            valueTextPaint.color = 0xFF10B981.toInt()
+            canvas.drawText(cachedTripShort, cx, midY, valueTextPaint)
+            labelTextPaint.textSize = r * 0.21f
+            labelTextPaint.color = 0xFF94A3B8.toInt()
+            canvas.drawText("ODO " + dispOdo + " KM", cx, midY + r * 0.46f, labelTextPaint)
+        }
     }
 
     private fun drawSuzukiRallyDynamic(canvas: Canvas, w: Float, h: Float) {
@@ -1031,14 +1105,23 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
         val lCx = (pad + leftBoxRight) * 0.5f
 
         speedTextPaint.textSize = h * 0.34f
-        canvas.drawText(cachedSpeedStr, lCx, h * 0.62f, speedTextPaint)
+        canvas.drawText(cachedSpeedStr, lCx, h * 0.58f, speedTextPaint)
 
-        labelTextPaint.textSize = h * 0.042f
+        labelTextPaint.textSize = h * 0.040f
         labelTextPaint.color = 0xFF38BDF8.toInt()
-        val gpsTag = if (!TouringSettings.gpsEnabled) "OFF" else if (dispGpsSpeed >= 0f) dispGpsSpeed.roundToInt().toString() + " KM/H" else "--"
-        canvas.drawText("BIKE KM/H   •   GPS: " + gpsTag, lCx, h * 0.74f, labelTextPaint)
+        val subLine = if (Obd2Manager.isLive || demoMode) {
+            dispRpm.roundToInt().toString() + " RPM   •   TPS " + dispTps.roundToInt() + "%"
+        } else {
+            val gpsTag = if (!TouringSettings.gpsEnabled) "OFF" else if (dispGpsSpeed >= 0f) dispGpsSpeed.roundToInt().toString() + " KM/H" else "--"
+            "BIKE KM/H   •   GPS: " + gpsTag
+        }
+        canvas.drawText(subLine, lCx, h * 0.70f, labelTextPaint)
 
-        valueTextPaint.textSize = h * 0.075f
+        if (Obd2Manager.isLive || demoMode) {
+            drawTpsStrip(canvas, pad + w * 0.06f, h * 0.73f, leftBoxRight - w * 0.06f, h * 0.76f)
+        }
+
+        valueTextPaint.textSize = h * 0.072f
         valueTextPaint.color = if (dispGear == "N") 0xFF10B981.toInt() else 0xFFF59E0B.toInt()
         canvas.drawText("GEAR " + dispGear + "   •   ODO " + dispOdo + " KM", lCx, h * 0.87f, valueTextPaint)
 
@@ -1067,11 +1150,14 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
             "FUEL (~" + dte + " KM)", bars.toString() + " / 6",
             if (dispFuel <= 1.2f) 0xFFF59E0B.toInt() else 0xFF38BDF8.toInt())
 
-        val tripLabel = if (SuzukiBlePoller.hasLiveData) "TRIP A" else "BATTERY"
-        val tripVal = if (SuzukiBlePoller.hasLiveData) cachedTripStr else String.format(Locale.US, "%.1fV", dispVolt)
-        drawRallyCard(canvas, midX + cGap * 0.5f, midY + cGap * 0.5f, rRight, h * 0.94f,
-            tripLabel, tripVal,
-            0xFF10B981.toInt())
+        if (Obd2Manager.isLive || demoMode) {
+            val vColor = if (dispVolt in 1f..12.2f || dispVolt > 15.0f) 0xFFFF1744.toInt() else 0xFF10B981.toInt()
+            drawRallyCard(canvas, midX + cGap * 0.5f, midY + cGap * 0.5f, rRight, h * 0.94f,
+                "BATTERY (" + cachedTripShort + ")", cachedVoltStr, vColor)
+        } else {
+            drawRallyCard(canvas, midX + cGap * 0.5f, midY + cGap * 0.5f, rRight, h * 0.94f,
+                "TRIP A", cachedTripStr, 0xFF10B981.toInt())
+        }
     }
 
     private fun drawRallyCard(
@@ -1092,7 +1178,7 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
 
         val cx = cardRect.centerX()
         val cy = cardRect.centerY()
-        labelTextPaint.textSize = (b - t) * 0.14f
+        labelTextPaint.textSize = (b - t) * 0.13f
         labelTextPaint.color = 0xFF94A3B8.toInt()
         canvas.drawText(title, cx, t + (b - t) * 0.28f, labelTextPaint)
 
@@ -1121,15 +1207,20 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
         }
 
         speedTextPaint.textSize = r * 0.56f
-        canvas.drawText(cachedSpeedStr, cx, cy + r * 0.16f, speedTextPaint)
+        canvas.drawText(cachedSpeedStr, cx, cy + r * 0.14f, speedTextPaint)
 
-        labelTextPaint.textSize = r * 0.105f
+        labelTextPaint.textSize = r * 0.10f
         labelTextPaint.color = 0xFF00E5FF.toInt()
-        val gpsText = if (!TouringSettings.gpsEnabled) "OFF" else if (dispGpsSpeed >= 0f) dispGpsSpeed.roundToInt().toString() else "--"
+        val midTag = if (Obd2Manager.isLive || demoMode) {
+            "TPS " + dispTps.roundToInt() + "%  •  " + cachedVoltStr
+        } else {
+            val gpsText = if (!TouringSettings.gpsEnabled) "OFF" else if (dispGpsSpeed >= 0f) dispGpsSpeed.roundToInt().toString() else "--"
+            "GPS " + gpsText
+        }
         canvas.drawText(
-            "GPS " + gpsText + "   •   G" + dispGear + "   •   " + cachedTempStr,
+            midTag + "  •  G" + dispGear + "  •  " + cachedTempStr,
             cx,
-            cy + r * 0.44f,
+            cy + r * 0.42f,
             labelTextPaint
         )
     }
