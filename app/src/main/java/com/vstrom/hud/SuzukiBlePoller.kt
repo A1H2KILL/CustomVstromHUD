@@ -618,6 +618,9 @@ object SuzukiBlePoller {
     }
 
     fun connectToDevice(context: Context, device: BluetoothDevice, displayName: String = "SBM010025770") {
+        if ((_state.value is ClusterBleState.Connected || _state.value is ClusterBleState.Connecting) && bluetoothGatt != null) {
+            return
+        }
         val appCtx = context.applicationContext
         appContext = appCtx
         if (!hasRequiredPermissions(appCtx)) {
@@ -956,22 +959,11 @@ object SuzukiBlePoller {
             PendingIntent.FLAG_UPDATE_CURRENT
         }
         val pendingIntent = PendingIntent.getBroadcast(context, 2501, intent, flags)
-
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
-            .build()
-
-        val filters = listOf(
-            ScanFilter.Builder().setDeviceName("SBM010025770").build()
-        )
-
         try {
-            scanner.startScan(filters, settings, pendingIntent)
-        } catch (e: Exception) {
-            Log.e(TAG, "PendingIntent scan failed: " + e.message)
+            scanner.stopScan(pendingIntent)
+        } catch (_: Exception) {
         }
     }
-
     fun disconnect() {
         cleanupAfterDisconnect()
         _state.value = ClusterBleState.Idle

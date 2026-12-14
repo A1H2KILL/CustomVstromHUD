@@ -233,16 +233,17 @@ object Obd2Manager {
     }
 
     private fun openBluetoothSocket(device: BluetoothDevice): BluetoothSocket {
-        // Single clean SPP socket (avoids 3x rapid page scans that starve BLE)
-        return try {
-            val s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
-            s.connect()
-            s
+        var firstSock: BluetoothSocket? = null
+        try {
+            firstSock = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
+            firstSock.connect()
+            return firstSock
         } catch (_: Exception) {
-            val s2 = device.createRfcommSocketToServiceRecord(SPP_UUID)
-            s2.connect()
-            s2
+            try { firstSock?.close() } catch (_: Exception) {}
         }
+        val s2 = device.createRfcommSocketToServiceRecord(SPP_UUID)
+        s2.connect()
+        return s2
     }
 
     private fun runSessionControlled(context: Context, adapter: BluetoothAdapter, mac: String, displayName: String) {
@@ -289,7 +290,7 @@ object Obd2Manager {
             lastCmd = "ATZ"
             val atz = sendCmdWaitPrompt(output, input, "ATZ", 2200L)
             logTrace("ATZ:" + atz.replace("\r", "").replace("\n", "").take(14))
-            Thread.sleep(200L)
+            Thread.sleep(300L)
 
             lastCmd = "ATE0"
             sendCmdWaitPrompt(output, input, "ATE0", 1000L)
@@ -363,7 +364,7 @@ object Obd2Manager {
                 Thread.sleep(35L)
 
                 // 3. Safe core rotating PIDs only (TPS, Temp, ATRV) unless user enables Extra PIDs
-                when (cycle % 4) {
+                when (cycle % 6) {
                     0 -> {
                         lastCmd = "0111"
                         val tpsResp = sendCmdWaitPrompt(output, input, "0111", 1800L)
@@ -380,7 +381,7 @@ object Obd2Manager {
                             gotFrame = true
                         }
                     }
-                    2 -> {
+                    4 -> {
                         lastCmd = "ATRV"
                         val atr = sendCmdWaitPrompt(output, input, "ATRV", 1200L)
                         val v = voltRegex.find(atr)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
@@ -390,7 +391,7 @@ object Obd2Manager {
                             ThermalAlertManager.checkVoltage(context, v, liveRpm)
                         }
                     }
-                    3 -> {
+                    5 -> {
                         if (pollExtraPids) {
                             when ((cycle / 4) % 3) {
                                 0 -> {
