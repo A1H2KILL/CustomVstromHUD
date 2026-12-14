@@ -104,7 +104,6 @@ object SuzukiBlePoller {
     private var handshakeStarted = false
     private var invertedChecksum = false
     @Volatile private var scanFoundLock = false
-                userDisconnected = false
     @Volatile private var userDisconnected = false
 
     private fun logBle(msg: String) {
@@ -137,7 +136,7 @@ object SuzukiBlePoller {
         if (TouringSettings.gpsEnabled) {
             startGpsIfAllowed(context.applicationContext)
         }
-        if (_state.value is ClusterBleState.Idle) {
+        if (!userDisconnected && _state.value is ClusterBleState.Idle) {
             startScan(context.applicationContext, autoConnectIfSaved = true)
         }
     }
@@ -149,6 +148,7 @@ object SuzukiBlePoller {
     }
 
     fun exitUsbSleepMode(context: Context) {
+        userDisconnected = false
         appContext = context.applicationContext
         TouringSettings.load(context)
         if (TouringSettings.gpsEnabled) {
@@ -421,13 +421,14 @@ object SuzukiBlePoller {
         }
     }
 
-    // 16s watchdog (avoids thrashing MIUI GATT slots on slow first connect)
     private val connectWatchdogRunnable = Runnable {
         if (!packetsVerified && bluetoothGatt != null) {
             logBle("16s timeout->reset")
             cleanupAfterDisconnect()
             _state.value = ClusterBleState.Idle
-            appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1800L) }
+            if (!userDisconnected) {
+                appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1800L) }
+            }
         }
     }
 
@@ -511,6 +512,7 @@ object SuzukiBlePoller {
     fun startScan(context: Context, autoConnectIfSaved: Boolean = true) {
         val appCtx = context.applicationContext
         appContext = appCtx
+        userDisconnected = false
         TouringSettings.load(appCtx)
         if (!hasRequiredPermissions(appCtx)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
@@ -573,7 +575,6 @@ object SuzukiBlePoller {
                             stopScan(appCtx)
                             logBle("Found " + advName)
 
-                            // Wait 350ms on Main Thread after stopScan() so Xiaomi/Redmi BT HAL finishes HCI Scan-Stop
                             mainHandler.postDelayed({
                                 val savedMac = getSavedClusterMac(appCtx)
                                 if (autoConnectIfSaved && (savedMac == null || savedMac == device.address)) {
@@ -631,6 +632,7 @@ object SuzukiBlePoller {
     fun connectToDevice(context: Context, device: BluetoothDevice, displayName: String = "SBM010025770") {
         val appCtx = context.applicationContext
         appContext = appCtx
+        userDisconnected = false
         if (!hasRequiredPermissions(appCtx)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
@@ -687,7 +689,9 @@ object SuzukiBlePoller {
                 if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
                     cleanupAfterDisconnect()
                     _state.value = ClusterBleState.Error("GATT " + status)
-                    if (!userDisconnected) { appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2200L) } }
+                    if (!userDisconnected) {
+                        appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2200L) }
+                    }
                     return@post
                 }
 
@@ -707,7 +711,9 @@ object SuzukiBlePoller {
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     cleanupAfterDisconnect()
                     _state.value = ClusterBleState.Idle
-                    if (!userDisconnected) { appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2000L) } }
+                    if (!userDisconnected) {
+                        appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2000L) }
+                    }
                 }
             }
         }
