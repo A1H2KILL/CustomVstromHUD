@@ -7,6 +7,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import kotlinx.coroutines.flow.StateFlow
@@ -27,9 +28,12 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
         private const val MAX_RPM = 11000f
         private const val REDLINE_RPM = 9000f
         private const val SHIFT_RPM = 9500f
-        private const val ACTIVE_FRAME_MS = 42L   // ~24 FPS while riding / demo
-        private const val IDLE_FRAME_MS = 200L    // 5 FPS when parked (massive CPU/GPU savings)
+        private const val ACTIVE_FRAME_MS = 42L
+        private const val IDLE_FRAME_MS = 200L
     }
+
+    var onThemeCycled: ((CockpitTheme) -> Unit)? = null
+    var onAmbientLuxChanged: ((Float) -> Unit)? = null
 
     var currentTheme: CockpitTheme = loadSavedTheme()
         private set
@@ -62,6 +66,8 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     private var peakRightLean = 0f
     private var dispOdo = 0
     private var dispGear = "N"
+    private var highSunContrast = false
+    private var lastLuxNotifyMs = 0L
 
     private var lastFrameNs = 0L
     private var demoStartMs = 0L
@@ -81,8 +87,8 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    private val lightSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_LIGHT)
 
-    // Offscreen RGB_565 static background cache (eliminates per-frame trig & gradient redraws)
     private var staticCache: Bitmap? = null
     private var cachedTheme: CockpitTheme? = null
 
@@ -151,6 +157,24 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
         strokeWidth = 4f
         style = Paint.Style.STROKE
     }
+    private val navBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xEE0B1726.toInt()
+        style = Paint.Style.FILL
+    }
+    private val navBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF10B981.toInt()
+        strokeWidth = 3f
+        style = Paint.Style.STROKE
+    }
+    private val navLeftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFF8FAFC.toInt()
+        textAlign = Paint.Align.LEFT
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    }
+    private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xDD451A03.toInt()
+        style = Paint.Style.FILL
+    }
 
     private val mainTachRect = RectF()
     private val outerBezelRect = RectF()
@@ -160,6 +184,8 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     private val leanArcRect = RectF()
     private val ledRect = RectF()
     private val cardRect = RectF()
+    private val navRect = RectF()
+    private val badgeRect = RectF()
     private val needlePath = Path()
     private val gradMatrix = Matrix()
 
@@ -180,31 +206,36 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     }
 
     init {
+        isFocusable = true
+        isFocusableInTouchMode = true
         bindHudDataReflection()
     }
+
+    fun getDisplaySnapshot(): Triple<Int, Int, Int> =
+        Triple(dispSpeed.roundToInt(), dispTemp.roundToInt(), dispFuel.roundToInt())
 
     fun setRenderPaused(paused: Boolean) {
         if (renderPaused == paused) return
         renderPaused = paused
         if (paused) {
             removeCallbacks(renderRunnable)
-            unregisterAccel()
+            unregisterSensors()
         } else if (attached) {
             lastFrameNs = System.nanoTime()
-            registerAccel()
+            registerSensors()
             removeCallbacks(renderRunnable)
             post(renderRunnable)
         }
     }
 
-    private fun registerAccel() {
-        if (sensorActive || accelSensor == null) return
-        // SENSOR_DELAY_UI (~15Hz) cuts sensor hub CPU wakeups by >75% vs SENSOR_DELAY_GAME
-        sensorManager?.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_UI)
+    private fun registerSensors() {
+        if (sensorActive) return
+        accelSensor?.let { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+        lightSensor?.let { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
         sensorActive = true
     }
 
-    private fun unregisterAccel() {
+    private fun unregisterSensors() {
         if (!sensorActive) return
         sensorManager?.unregisterListener(this)
         sensorActive = false
@@ -230,7 +261,28 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
             .apply()
         cachedTheme = null
         invalidate()
+        onThemeCycled?.invoke(next)
         return next
+    }
+
+    // Handle waterproof Bluetooth handlebar media/volume buttons without touching screen
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                cycleTheme()
+                true
+            }
+            KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                ThermalAlertManager.speakStatusSummary(
+                    context,
+                    dispSpeed.roundToInt(),
+                    dispTemp.roundToInt(),
+                    if (SuzukiBlePoller.hasLiveData) SuzukiBlePoller.liveFuelBars else dispFuel.roundToInt()
+                )
+                true
+            }
+            else -> super.onKeyDown(keyCode, event)
+        }
     }
 
     private fun bindHudDataReflection() {
@@ -282,7 +334,7 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
         attached = true
         if (!renderPaused) {
             lastFrameNs = System.nanoTime()
-            registerAccel()
+            registerSensors()
             removeCallbacks(renderRunnable)
             post(renderRunnable)
         }
@@ -291,18 +343,27 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     override fun onDetachedFromWindow() {
         attached = false
         removeCallbacks(renderRunnable)
-        unregisterAccel()
+        unregisterSensors()
         super.onDetachedFromWindow()
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
-        val ax = event.values[0]
-        val ay = event.values[1]
-        val az = event.values[2]
-        val rawDeg = Math.toDegrees(atan2(ay.toDouble(), hypot(ax.toDouble(), az.toDouble()))).toFloat()
-        val clamped = rawDeg.coerceIn(-48f, 48f)
-        sensorLeanDeg += (clamped - sensorLeanDeg) * 0.25f
+        if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
+            val ax = event.values[0]
+            val ay = event.values[1]
+            val az = event.values[2]
+            val rawDeg = Math.toDegrees(atan2(ay.toDouble(), hypot(ax.toDouble(), az.toDouble()))).toFloat()
+            val clamped = rawDeg.coerceIn(-48f, 48f)
+            sensorLeanDeg += (clamped - sensorLeanDeg) * 0.25f
+        } else if (event.sensor.type == Sensor.TYPE_LIGHT) {
+            val lux = event.values[0]
+            highSunContrast = lux > 2500f
+            val now = SystemClock.uptimeMillis()
+            if ((now - lastLuxNotifyMs) > 2500L) {
+                lastLuxNotifyMs = now
+                onAmbientLuxChanged?.invoke(lux)
+            }
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -380,7 +441,6 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
         val wf = w.toFloat()
         val hf = h.toFloat()
 
-        // Pure AMOLED black base for minimum display power draw
         c.drawColor(Color.BLACK)
 
         when (currentTheme) {
@@ -400,7 +460,6 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
                 trackArcPaint.strokeWidth = strokeW
                 c.drawArc(mainTachRect, 150f, 240f, false, trackArcPaint)
 
-                // Pre-render all 55 ticks and 0..11 dial numbers once into cache
                 val totalTicks = 55
                 for (i in 0..totalTicks) {
                     val frac = i.toFloat() / totalTicks
@@ -432,7 +491,6 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
                     }
                 }
 
-                // Static left & right pod containers + background sub-arcs
                 c.drawRoundRect(leftPodRect, 24f, 24f, podBgPaint)
                 c.drawRoundRect(rightPodRect, 24f, 24f, podBgPaint)
                 podBorderPaint.color = 0xFF1E293B.toInt()
@@ -567,6 +625,7 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
             if (rawOdo > 0) dispOdo = rawOdo
 
             dispGear = estimateGear(dispSpeed, dispRpm)
+            MaintenanceAndTripManager.onLeanSample(dispLean)
         }
 
         if (dispLean < -peakLeftLean) peakLeftLean = -dispLean
@@ -597,15 +656,75 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
 
         val wf = w.toFloat()
         val hf = h.toFloat()
+        speedTextPaint.color = if (highSunContrast) Color.WHITE else 0xFFF8FAFC.toInt()
+
         when (currentTheme) {
             CockpitTheme.REALDASH_GT -> drawRealDashGtDynamic(canvas, wf, hf)
             CockpitTheme.SUZUKI_RALLY -> drawSuzukiRallyDynamic(canvas, wf, hf)
             CockpitTheme.CYBER_HUD -> drawCyberHudDynamic(canvas, wf, hf)
         }
+
+        // Google Maps Turn-by-Turn banner (top-center when active)
+        val navFresh = MapsNavState.active && (System.currentTimeMillis() - MapsNavState.lastUpdateMs) < 30_000L
+        if (navFresh) {
+            drawMapsNavBanner(canvas, wf, hf)
+        }
+
+        // Maintenance Due reminder badge (shown only when parked at 0 km/h)
+        if (!demoMode && dispSpeed < 2f && dispOdo > 0) {
+            val dueText = MaintenanceAndTripManager.getDueAlertLabel(context, dispOdo)
+            if (dueText != null) {
+                drawServiceDueBadge(canvas, wf, hf, dueText)
+            }
+        }
+    }
+
+    private fun drawMapsNavBanner(canvas: Canvas, w: Float, h: Float) {
+        val bw = w * 0.54f
+        val left = (w - bw) * 0.5f
+        val top = h * 0.105f
+        val bot = h * 0.235f
+        navRect.set(left, top, left + bw, bot)
+        canvas.drawRoundRect(navRect, 18f, 18f, navBgPaint)
+        canvas.drawRoundRect(navRect, 18f, 18f, navBorderPaint)
+
+        val bh = bot - top
+        valueTextPaint.textSize = bh * 0.62f
+        valueTextPaint.color = 0xFF10B981.toInt()
+        canvas.drawText(MapsNavState.arrowGlyph, left + bh * 0.55f, top + bh * 0.72f, valueTextPaint)
+
+        navLeftPaint.textSize = bh * 0.36f
+        navLeftPaint.color = Color.WHITE
+        val headline = MapsNavState.distanceText + "  •  " + MapsNavState.instructionText.take(26)
+        canvas.drawText(headline, left + bh * 1.05f, top + bh * 0.48f, navLeftPaint)
+
+        if (MapsNavState.etaText.isNotBlank()) {
+            navLeftPaint.textSize = bh * 0.25f
+            navLeftPaint.color = 0xFF38BDF8.toInt()
+            canvas.drawText(MapsNavState.etaText, left + bh * 1.05f, top + bh * 0.82f, navLeftPaint)
+        }
+    }
+
+    private fun drawServiceDueBadge(canvas: Canvas, w: Float, h: Float, msg: String) {
+        val bw = w * 0.42f
+        val left = (w - bw) * 0.5f
+        val top = h * 0.905f
+        val bot = h * 0.975f
+        badgeRect.set(left, top, left + bw, bot)
+        canvas.drawRoundRect(badgeRect, 14f, 14f, badgeBgPaint)
+        podBorderPaint.color = 0xFFF59E0B.toInt()
+        podBorderPaint.strokeWidth = 2f
+        canvas.drawRoundRect(badgeRect, 14f, 14f, podBorderPaint)
+
+        labelTextPaint.textSize = (bot - top) * 0.48f
+        labelTextPaint.color = 0xFFFDE68A.toInt()
+        canvas.drawText("⚠ " + msg, w * 0.5f, top + (bot - top) * 0.68f, labelTextPaint)
     }
 
     private fun drawRealDashGtDynamic(canvas: Canvas, w: Float, h: Float) {
-        drawShiftLightBar(canvas, w * 0.22f, h * 0.105f, w * 0.78f, h * 0.135f)
+        if (!MapsNavState.active) {
+            drawShiftLightBar(canvas, w * 0.22f, h * 0.105f, w * 0.78f, h * 0.135f)
+        }
 
         val cx = mainTachRect.centerX()
         val cy = mainTachRect.centerY()
@@ -733,8 +852,9 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
             }
             canvas.drawRoundRect(ledRect, 6f, 6f, ledPaint)
         }
-        labelTextPaint.textSize = r * 0.21f
-        canvas.drawText("FUEL  " + litBars + "/6", cx, barAreaBot + r * 0.34f, labelTextPaint)
+        val dte = MaintenanceAndTripManager.estimateRangeKm(litBars)
+        labelTextPaint.textSize = r * 0.19f
+        canvas.drawText("FUEL " + litBars + "/6 • ~" + dte + "KM", cx, barAreaBot + r * 0.34f, labelTextPaint)
     }
 
     private fun drawRightPodDynamic(canvas: Canvas) {
@@ -783,26 +903,29 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
     }
 
     private fun drawSuzukiRallyDynamic(canvas: Canvas, w: Float, h: Float) {
-        val pad = w * 0.03f
-        val barTop = h * 0.13f
-        val barBot = h * 0.22f
-        val segs = 28
-        val gap = 5f
-        val sw = (w - pad * 2f - gap * (segs - 1)) / segs
-        val litSegs = ((dispRpm / MAX_RPM) * segs).roundToInt().coerceIn(0, segs)
+        if (!MapsNavState.active) {
+            val pad = w * 0.03f
+            val barTop = h * 0.13f
+            val barBot = h * 0.22f
+            val segs = 28
+            val gap = 5f
+            val sw = (w - pad * 2f - gap * (segs - 1)) / segs
+            val litSegs = ((dispRpm / MAX_RPM) * segs).roundToInt().coerceIn(0, segs)
 
-        for (i in 0 until segs) {
-            val sx = pad + i * (sw + gap)
-            ledRect.set(sx, barTop, sx + sw, barBot)
-            ledPaint.color = when {
-                i >= litSegs -> 0xFF121A2B.toInt()
-                i < 16 -> 0xFF00E5FF.toInt()
-                i < 22 -> 0xFFF59E0B.toInt()
-                else -> 0xFFFF1744.toInt()
+            for (i in 0 until segs) {
+                val sx = pad + i * (sw + gap)
+                ledRect.set(sx, barTop, sx + sw, barBot)
+                ledPaint.color = when {
+                    i >= litSegs -> 0xFF121A2B.toInt()
+                    i < 16 -> 0xFF00E5FF.toInt()
+                    i < 22 -> 0xFFF59E0B.toInt()
+                    else -> 0xFFFF1744.toInt()
+                }
+                canvas.drawRoundRect(ledRect, 4f, 4f, ledPaint)
             }
-            canvas.drawRoundRect(ledRect, 4f, 4f, ledPaint)
         }
 
+        val pad = w * 0.03f
         val leftBoxRight = w * 0.54f
         val lCx = (pad + leftBoxRight) * 0.5f
 
@@ -834,8 +957,10 @@ class RealDashCockpitView(context: Context) : View(context), SensorEventListener
             "BANK ANGLE", abs(dispLean).roundToInt().toString() + "°",
             0xFF00E5FF.toInt())
 
+        val bars = dispFuel.roundToInt().coerceIn(0, 6)
+        val dte = MaintenanceAndTripManager.estimateRangeKm(bars)
         drawRallyCard(canvas, rLeft, midY + cGap * 0.5f, midX - cGap * 0.5f, h * 0.94f,
-            "FUEL BARS", dispFuel.roundToInt().toString() + " / 6",
+            "FUEL (~" + dte + " KM)", bars.toString() + " / 6",
             if (dispFuel <= 1.2f) 0xFFF59E0B.toInt() else 0xFF38BDF8.toInt())
 
         val tripLabel = if (SuzukiBlePoller.hasLiveData) "TRIP A" else "BATTERY"

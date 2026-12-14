@@ -75,6 +75,8 @@ object SuzukiBlePoller {
 
     private var gpsStarted = false
     private var locationManager: LocationManager? = null
+    private var lastNavSentKey = ""
+    private var lastNavSentMs = 0L
 
     private val _state = MutableStateFlow<ClusterBleState>(ClusterBleState.Idle)
     val state: StateFlow<ClusterBleState> = _state.asStateFlow()
@@ -127,6 +129,20 @@ object SuzukiBlePoller {
         }
     }
 
+    fun enterUsbSleepMode() {
+        stopGps()
+        appContext?.let { stopScan(it) }
+        disconnect()
+    }
+
+    fun exitUsbSleepMode(context: Context) {
+        appContext = context.applicationContext
+        if (isGpsEnabled(context)) {
+            startGpsIfAllowed(context.applicationContext)
+        }
+        startScan(context.applicationContext, autoConnectIfSaved = true)
+    }
+
     fun getPredictedBikeSpeedKmh(): Float {
         if (!hasLiveData) return 0f
         val base = liveSpeedKmh.toFloat()
@@ -153,10 +169,14 @@ object SuzukiBlePoller {
 
     private val gpsListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            if (location.hasSpeed()) {
-                val now = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            val kmh = if (location.hasSpeed()) {
                 val rawKmh = location.speed * 3.6f
-                val kmh = if (rawKmh < 1.8f) 0f else rawKmh
+                if (rawKmh < 1.8f) 0f else rawKmh
+            } else {
+                0f
+            }
+            if (location.hasSpeed()) {
                 if (liveGpsSpeedKmh >= 0f && lastGpsFixMs > 0L) {
                     val dt = ((now - lastGpsFixMs).toFloat() / 1000f).coerceIn(0.4f, 6.0f)
                     val instRate = ((kmh - liveGpsSpeedKmh) / dt).coerceIn(-18f, 18f)
@@ -165,6 +185,7 @@ object SuzukiBlePoller {
                 liveGpsSpeedKmh = kmh
                 lastGpsFixMs = now
             }
+            MaintenanceAndTripManager.onGpsFix(location.latitude, location.longitude, kmh)
         }
 
         @Deprecated("Deprecated in Java")
@@ -179,7 +200,6 @@ object SuzukiBlePoller {
             val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
             locationManager = lm
             if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                // 2s / 2m interval saves substantial GNSS power when stationary
                 lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2000L, 2f, gpsListener, Looper.getMainLooper())
                 gpsStarted = true
             }
@@ -257,6 +277,58 @@ object SuzukiBlePoller {
             f[i] = FF_BYTE
         }
         return sealFrame(f)
+    }
+
+    // Exact 30-byte Navigation frame (?1) matching Zuki_Nav / Suzuki Ride Connect
+    fun sendNavigationFrame(
+        iconId: Int,
+        toTurnDigits: String,
+        toTurnUnit: Char,
+        eta6: String,
+        remDigits: String,
+        remUnit: Char,
+        active: Boolean
+    ) {
+        if (bluetoothGatt == null || writeChar == null) return
+        val key = "$iconId|$toTurnDigits$toTurnUnit|$eta6|$remDigits$remUnit|$active"
+        val now = System.currentTimeMillis()
+        if (active && key == lastNavSentKey && (now - lastNavSentMs) < 1500L) return
+        lastNavSentKey = key
+        lastNavSentMs = now
+
+        val dTurn = toTurnDigits.take(4).padStart(4, '0')
+        val dEta = eta6.take(6).padStart(6, '0')
+        val dRem = remDigits.take(4).padStart(4, '0')
+
+        val f = ByteArray(FRAME_SIZE)
+        f[0] = START_BYTE
+        f[1] = '1'.code.toByte()
+        f[2] = iconId.coerceIn(1, 52).toByte()
+        f[3] = FF_BYTE
+        for (i in 0 until 4) f[4 + i] = dTurn[i].code.toByte()
+        f[8] = toTurnUnit.code.toByte()
+        for (i in 0 until 6) f[9 + i] = dEta[i].code.toByte()
+        f[15] = FF_BYTE
+        f[16] = FF_BYTE
+        f[17] = FF_BYTE
+        for (i in 0 until 4) f[18 + i] = dRem[i].code.toByte()
+        f[22] = remUnit.code.toByte()
+        f[23] = '1'.code.toByte() // NavStatus.OK
+        f[24] = (if (active) '1' else '0').code.toByte()
+        f[25] = FF_BYTE
+        f[26] = FF_BYTE
+        f[27] = FF_BYTE
+        val frame = sealFrame(f)
+
+        mainHandler.post {
+            // Replace any older queued nav frame so the dash always gets the freshest turn
+            val iter = writeQueue.iterator()
+            while (iter.hasNext()) {
+                val q = iter.next()
+                if (q.size >= 2 && q[1] == '1'.code.toByte()) iter.remove()
+            }
+            enqueueFrame(frame)
+        }
     }
 
     private val statusTickerRunnable = object : Runnable {
@@ -337,6 +409,7 @@ object SuzukiBlePoller {
     fun init(context: Context) {
         appContext = context.applicationContext
         isGpsEnabled(context)
+        ThermalAlertManager.init(context.applicationContext)
         if (!hasRequiredPermissions(context)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
@@ -398,7 +471,6 @@ object SuzukiBlePoller {
 
             stopScan(appCtx)
 
-            // Balanced scan mode prevents 100% BLE radio duty cycle drain
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
                 .setReportDelay(0L)
@@ -521,7 +593,6 @@ object SuzukiBlePoller {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 appContext?.let { saveCluster(it, gatt.device, name) }
                 discoveryStarted = false
-                // Use HIGH briefly for fast service discovery, then drop to BALANCED once live
                 try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Exception) {}
                 val mtuOk = try { gatt.requestMtu(250) } catch (_: Exception) { false }
                 if (!mtuOk) {
@@ -619,7 +690,7 @@ object SuzukiBlePoller {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            if (characteristic.uuid == CHAR_NOTIFY_UUID) {
+            if (characteristic.uuid == CHAR_NOTIFY_UUID || characteristic.uuid == notifyChar?.uuid) {
                 handleIncomingPacket(gatt, value)
             }
         }
@@ -759,6 +830,9 @@ object SuzukiBlePoller {
         liveFuelBars = fuelBars
         liveEngineTempC = engineTempC
         hasLiveData = true
+
+        MaintenanceAndTripManager.onClusterData(appContext, odoKm, liveTripAKm, speedKmh, engineTempC)
+        ThermalAlertManager.checkTelemetry(appContext, engineTempC, fuelBars)
     }
 
     fun registerIgnitionBackgroundScan(context: Context) {
