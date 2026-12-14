@@ -271,6 +271,7 @@ class TouringMenuOverlay(
                 Obd2Manager.disconnect()
             })
             row.addView(makeToggleChip("CLONE SAFE", Obd2Manager.cloneSafeMode) { Obd2Manager.cloneSafeMode = !Obd2Manager.cloneSafeMode; renderActiveTab() })
+            row.addView(makeToggleChip("VOLTS (ATRV)", Obd2Manager.pollVoltageAtrv) { Obd2Manager.pollVoltageAtrv = !Obd2Manager.pollVoltageAtrv; renderActiveTab() })
             row.addView(makeToggleChip("EXTRA PIDs", Obd2Manager.pollExtraPids) { Obd2Manager.pollExtraPids = !Obd2Manager.pollExtraPids; renderActiveTab() })
             row.addView(makeToggleChip("AUTO-CONNECT", TouringSettings.obdAutoConnect) {
                 TouringSettings.setObdAutoConnect(activity, !TouringSettings.obdAutoConnect)

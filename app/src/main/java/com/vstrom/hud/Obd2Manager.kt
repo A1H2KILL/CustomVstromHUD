@@ -40,6 +40,7 @@ object Obd2Manager {
 
     @Volatile var isLive: Boolean = false
     @Volatile var cloneSafeMode: Boolean = true
+    @Volatile var pollVoltageAtrv: Boolean = false
     @Volatile var pollExtraPids: Boolean = false
     @Volatile var liveRpm: Int = 0
     @Volatile var liveSpeedKmh: Int = 0
@@ -275,39 +276,28 @@ object Obd2Manager {
             val input: InputStream = sock.inputStream
             val output: OutputStream = sock.outputStream
 
-            // Standard OBD-Docker-compatible ELM327 init
-            Thread.sleep(400L)
-            lastCmd = "ATZ"
-            val atz = sendCmdStrictPrompt(output, input, "ATZ", 3500L)
-            logTrace("ATZ:" + atz.replace("\r", "").replace("\n", "").take(12))
+            // Soft prompt flush ONLY (NO ATZ — ATZ reboots single-chip Beken v2.1 BT SoCs)
             Thread.sleep(300L)
+            lastCmd = "WAKE"
+            sendCmdStrictPrompt(output, input, "", 800L)
+            Thread.sleep(150L)
 
             lastCmd = "ATE0"
-            sendCmdStrictPrompt(output, input, "ATE0", 2000L)
-            Thread.sleep(200L)
+            sendCmdStrictPrompt(output, input, "ATE0", 1800L)
+            Thread.sleep(150L)
 
             lastCmd = "ATL0"
-            sendCmdStrictPrompt(output, input, "ATL0", 2000L)
-            Thread.sleep(200L)
-
-            lastCmd = "ATRV"
-            val atrInit = sendCmdStrictPrompt(output, input, "ATRV", 2000L)
-            voltRegex.find(atrInit)?.groupValues?.get(1)?.toFloatOrNull()?.let { v ->
-                if (v in 8.0f..17.5f) {
-                    liveVoltage = v
-                    logTrace(String.format(Locale.US, "V=%.1f", v))
-                }
-            }
-            Thread.sleep(250L)
+            sendCmdStrictPrompt(output, input, "ATL0", 1800L)
+            Thread.sleep(150L)
 
             lastCmd = "ATSP0"
-            sendCmdStrictPrompt(output, input, "ATSP0", 2000L)
-            Thread.sleep(250L)
+            sendCmdStrictPrompt(output, input, "ATSP0", 1800L)
+            Thread.sleep(200L)
 
             lastCmd = "0100"
             val probe = sendCmdStrictPrompt(output, input, "0100", 4500L)
             logTrace("0100:" + probe.replace("\r", "").replace("\n", "").replace(" ", "").take(14))
-            Thread.sleep(300L)
+            Thread.sleep(250L)
 
             _state.value = Obd2State.Connected(displayName)
             var cycle = 0
@@ -341,7 +331,7 @@ object Obd2Manager {
                     Thread.sleep(gapMs)
                 }
 
-                // Standard 010C (no trailing '1', strictly waits for '>' before next TX)
+                // 1. Crank RPM (010C)
                 lastCmd = "010C"
                 val rpmResp = sendCmdStrictPrompt(output, input, "010C", 3200L)
                 if (cycle < 2) logTrace("0C:" + rpmResp.replace("\r", "").replace("\n", "").replace(" ", "").take(12))
@@ -352,6 +342,7 @@ object Obd2Manager {
                 }
                 Thread.sleep(gapMs)
 
+                // 2. ECU Speed (010D)
                 lastCmd = "010D"
                 val spdResp = sendCmdStrictPrompt(output, input, "010D", 3200L)
                 if (cycle < 2) logTrace("0D:" + spdResp.replace("\r", "").replace("\n", "").replace(" ", "").take(10))
@@ -362,6 +353,7 @@ object Obd2Manager {
                 }
                 Thread.sleep(gapMs)
 
+                // 3. Rotating Mode 01 PIDs (ATRV skipped unless explicitly enabled by user)
                 when (cycle % 3) {
                     0 -> {
                         lastCmd = "0111"
@@ -378,7 +370,15 @@ object Obd2Manager {
                         }
                     }
                     2 -> {
-                        if (pollExtraPids) {
+                        if (pollVoltageAtrv) {
+                            lastCmd = "ATRV"
+                            val atr = sendCmdStrictPrompt(output, input, "ATRV", 2000L)
+                            val v = voltRegex.find(atr)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
+                            if (v in 8.0f..17.5f) {
+                                liveVoltage = v
+                                ThermalAlertManager.checkVoltage(context, v, liveRpm)
+                            }
+                        } else if (pollExtraPids) {
                             lastCmd = "0104"
                             val loadResp = sendCmdStrictPrompt(output, input, "0104", 3200L)
                             parsePidBytes(loadResp, "04", 1)?.let { b ->
@@ -417,7 +417,6 @@ object Obd2Manager {
         }
     }
 
-    // Never sends the next command into a busy clone; resyncs prompt if '>' is delayed
     private fun sendCmdStrictPrompt(output: OutputStream, input: InputStream, cmd: String, maxWaitMs: Long): String {
         val drainBuf = ByteArray(128)
         while (input.available() > 0) {
@@ -450,8 +449,8 @@ object Obd2Manager {
         }
 
         if (!sawPrompt && running.get()) {
-            logTrace(cmd + " slow->sync")
-            Thread.sleep(500L)
+            logTrace(cmd.ifEmpty { "WAKE" } + " slow->sync")
+            Thread.sleep(400L)
             while (input.available() > 0) {
                 if (input.read(drainBuf) == -1) throw IOException("EOF on resync")
             }
