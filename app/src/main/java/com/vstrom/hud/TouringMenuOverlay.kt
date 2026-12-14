@@ -186,7 +186,7 @@ class TouringMenuOverlay(
             "LIVE RIDE SESSION",
             MaintenanceAndTripManager.getRideSummaryLine() + "\n" + tripLine
         ) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             row.addView(makeActionChip("EXPORT GPX / CSV", 0xFF10B981.toInt()) {
                 val res = MaintenanceAndTripManager.exportRideLogs(activity)
                 Toast.makeText(activity, res, Toast.LENGTH_LONG).show()
@@ -204,7 +204,6 @@ class TouringMenuOverlay(
                 cockpitView.demoMode = !cockpitView.demoMode
                 renderActiveTab()
             })
-            card.addView(row)
         }
 
         val last60 = if (MaintenanceAndTripManager.last0to60Sec > 0f) String.format(Locale.US, "%.2fs", MaintenanceAndTripManager.last0to60Sec) else "--"
@@ -220,12 +219,11 @@ class TouringMenuOverlay(
                 "0–100 km/h:  Last $last100   |   Best $best100\n" +
                 "40–100 Pull: Last $lastRoll   |   Best $bestRoll"
         ) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             row.addView(makeActionChip("CLEAR BEST TIMES", 0xFF94A3B8.toInt()) {
                 MaintenanceAndTripManager.clearBestTimes(activity)
                 renderActiveTab()
             })
-            card.addView(row)
         }
 
         addSectionCard("RECENT RIDES", MaintenanceAndTripManager.getRideHistory(activity))
@@ -243,12 +241,12 @@ class TouringMenuOverlay(
         val iatStr = if (Obd2Manager.liveIatC > -50) Obd2Manager.liveIatC.toString() + "°C" else "--"
         val ignStr = if (!Obd2Manager.liveTimingDeg.isNaN()) String.format(Locale.US, "%.1f°", Obd2Manager.liveTimingDeg) else "--"
         val stftStr = if (!Obd2Manager.liveStftPct.isNaN()) String.format(Locale.US, "%+.1f%%", Obd2Manager.liveStftPct) else "--"
-        val ltftStr = if (!Obd2Manager.liveLtftPct.isNaN()) String.format(Locale.US, "%+.1f%%", Obd2Manager.liveLtftPct) else "--"
 
         return "Status: $stateLabel\n" +
             "RPM: ${Obd2Manager.liveRpm}   |   ECU Speed: ${Obd2Manager.liveSpeedKmh} km/h   |   TPS: ${Obd2Manager.liveTpsPct}%\n" +
             "Load: ${Obd2Manager.liveLoadPct}%   |   Volts: $vStr   |   ECU Temp: $tempStr   |   IAT: $iatStr\n" +
-            "Timing: $ignStr | STFT: $stftStr | Last Drop: " + Obd2Manager.lastDropReason + "\nTrace: " + Obd2Manager.getTraceText()
+            "Timing: $ignStr | STFT: $stftStr | Last Drop: " + Obd2Manager.lastDropReason + "\n" +
+            "Trace: " + Obd2Manager.getTraceText()
     }
 
     private fun buildObd2Tab() {
@@ -259,31 +257,49 @@ class TouringMenuOverlay(
         }
 
         addSectionCard("ELM327 OBD2 ADAPTER (ISO 15765-4 CAN 500K)", "Saved Adapter: " + savedDev) { card ->
-            val row = makeButtonRow()
-            row.addView(makeActionChip("PICK ELM327", 0xFF38BDF8.toInt()) {
+            val row1 = makeScrollButtonRow(card)
+            row1.addView(makeActionChip("PICK ELM327", 0xFF38BDF8.toInt()) {
                 showObdPickerDialog()
             })
-            row.addView(makeActionChip("CONNECT", 0xFF10B981.toInt()) {
+            row1.addView(makeActionChip("CONNECT", 0xFF10B981.toInt()) {
                 Obd2Manager.connect(activity)
-                Toast.makeText(activity, "Connecting to ELM327...", Toast.LENGTH_SHORT).show()
             })
-            row.addView(makeActionChip("DISCONNECT", 0xFFF59E0B.toInt()) {
+            row1.addView(makeActionChip("SOLO (BLE OFF)", 0xFFF59E0B.toInt()) {
+                SuzukiBlePoller.disconnect()
+                handler.postDelayed({ Obd2Manager.connect(activity) }, 500L)
+                Toast.makeText(activity, "BLE disconnected — testing OBD2 solo...", Toast.LENGTH_SHORT).show()
+            })
+            row1.addView(makeActionChip("DISCONNECT", 0xFFEF4444.toInt(), 0xFF2A0C12.toInt()) {
                 Obd2Manager.disconnect()
             })
-            row.addView(makeToggleChip("CLONE SAFE", Obd2Manager.cloneSafeMode) { Obd2Manager.cloneSafeMode = !Obd2Manager.cloneSafeMode; renderActiveTab() })
-            row.addView(makeToggleChip("VOLTS (ATRV)", Obd2Manager.pollVoltageAtrv) { Obd2Manager.pollVoltageAtrv = !Obd2Manager.pollVoltageAtrv; renderActiveTab() })
-            row.addView(makeToggleChip("EXTRA PIDs", Obd2Manager.pollExtraPids) { Obd2Manager.pollExtraPids = !Obd2Manager.pollExtraPids; renderActiveTab() })
-            row.addView(makeToggleChip("AUTO-CONNECT", TouringSettings.obdAutoConnect) {
+            row1.addView(makeActionChip(Obd2Manager.socketModeLabel(), 0xFF00E5FF.toInt()) {
+                Obd2Manager.cycleSocketMode()
+                renderActiveTab()
+            })
+
+            val row2 = makeScrollButtonRow(card)
+            row2.addView(makeToggleChip("CLONE SAFE", Obd2Manager.cloneSafeMode) {
+                Obd2Manager.cloneSafeMode = !Obd2Manager.cloneSafeMode
+                renderActiveTab()
+            })
+            row2.addView(makeToggleChip("VOLTS (ATRV)", Obd2Manager.pollVoltageAtrv) {
+                Obd2Manager.pollVoltageAtrv = !Obd2Manager.pollVoltageAtrv
+                renderActiveTab()
+            })
+            row2.addView(makeToggleChip("EXTRA PIDs", Obd2Manager.pollExtraPids) {
+                Obd2Manager.pollExtraPids = !Obd2Manager.pollExtraPids
+                renderActiveTab()
+            })
+            row2.addView(makeToggleChip("AUTO-CONNECT", TouringSettings.obdAutoConnect) {
                 TouringSettings.setObdAutoConnect(activity, !TouringSettings.obdAutoConnect)
                 renderActiveTab()
             })
-            card.addView(row)
         }
 
         obdLiveTextView = addSectionCard("LIVE ECU TELEMETRY & AFR FUEL TRIMS", buildObdLiveMetricsString())
 
         obdDtcTextView = addSectionCard("ECU FAULT CODE SCANNER (MODE 03 / 04)", Obd2Manager.dtcScanStatus) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             row.addView(makeActionChip("SCAN FAULT CODES", 0xFF38BDF8.toInt()) {
                 Obd2Manager.requestReadDtcs()
             })
@@ -297,7 +313,6 @@ class TouringMenuOverlay(
                     .setNegativeButton("Cancel", null)
                     .show()
             })
-            card.addView(row)
         }
 
         handler.postDelayed(obdLiveRefresh, 500L)
@@ -336,7 +351,7 @@ class TouringMenuOverlay(
             "GOOGLE MAPS TURN-BY-TURN → HUD + V-STROM LCD",
             "Notification Access: " + (if (permOk) "GRANTED" else "NOT GRANTED") + "\n" + livePreview
         ) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             if (!permOk) {
                 row.addView(makeActionChip("GRANT ACCESS", 0xFFF59E0B.toInt()) {
                     MapsNavState.openListenerSettings(activity)
@@ -354,7 +369,6 @@ class TouringMenuOverlay(
                 SuzukiBlePoller.sendDashTextPing("0050", "VSTROM", "LIVE")
                 Toast.makeText(activity, "Sent 4s LCD test frame to bike dash", Toast.LENGTH_SHORT).show()
             })
-            card.addView(row)
         }
 
         val alertStr = if (TouringSettings.clusterSpeedAlertKmh > 0) TouringSettings.clusterSpeedAlertKmh.toString() + " km/h" else "OFF"
@@ -362,7 +376,7 @@ class TouringMenuOverlay(
             "TWO-WAY SUZUKI CLUSTER SETTINGS",
             "Dash Greeting Name (?6): " + TouringSettings.riderName + "\nDash Speed Alert (?3): " + alertStr
         ) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             row.addView(makeActionChip("EDIT RIDER NAME", 0xFF38BDF8.toInt()) {
                 promptRiderName()
             })
@@ -374,7 +388,6 @@ class TouringMenuOverlay(
                     renderActiveTab()
                 })
             }
-            card.addView(row)
         }
     }
 
@@ -437,7 +450,7 @@ class TouringMenuOverlay(
             "Economy Setting: " + TouringSettings.mileageKmPerL + " km/L  →  Est. Range: ~" + dte + " km\n" +
                 MaintenanceAndTripManager.getLastRefuelSummary(activity)
         ) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             for (kmpl in intArrayOf(30, 33, 35, 38, 40)) {
                 row.addView(makeToggleChip("${kmpl} km/L", TouringSettings.mileageKmPerL == kmpl) {
                     TouringSettings.setMileageKmPerL(activity, kmpl)
@@ -449,7 +462,6 @@ class TouringMenuOverlay(
                 Toast.makeText(activity, res, Toast.LENGTH_LONG).show()
                 renderActiveTab()
             })
-            card.addView(row)
         }
     }
 
@@ -458,7 +470,7 @@ class TouringMenuOverlay(
             "HELMET INTERCOM AUDIO ALERTS (TTS)",
             "Ducks music over Bluetooth intercom for oil temp, warm-up, low fuel, and battery voltage alerts."
         ) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             row.addView(makeToggleChip("VOICE ALERTS", TouringSettings.audioAlertsEnabled) {
                 TouringSettings.setAudioAlertsEnabled(activity, !TouringSettings.audioAlertsEnabled)
                 renderActiveTab()
@@ -475,30 +487,26 @@ class TouringMenuOverlay(
                 val snap = cockpitView.getDisplaySnapshot()
                 ThermalAlertManager.speakStatusSummary(activity, snap.first, snap.second, snap.third)
             })
-            card.addView(row)
         }
 
         addSectionCard(
             "OIL TEMPERATURE THRESHOLDS  (Warm: " + TouringSettings.warmTempC + "°C  |  Hot: " + TouringSettings.hotTempC + "°C)",
             "Controls gauge warning color & voice alert trigger temperatures."
         ) { card ->
-            val row1 = makeButtonRow()
+            val row1 = makeScrollButtonRow(card)
             for (w in intArrayOf(105, 110, 112, 115)) {
                 row1.addView(makeToggleChip("WARM ${w}°", TouringSettings.warmTempC == w) {
                     TouringSettings.setWarmTempC(activity, w)
                     renderActiveTab()
                 })
             }
-            card.addView(row1)
-
-            val row2 = makeButtonRow()
+            val row2 = makeScrollButtonRow(card)
             for (h in intArrayOf(118, 120, 122, 125)) {
                 row2.addView(makeToggleChip("HOT ${h}°", TouringSettings.hotTempC == h) {
                     TouringSettings.setHotTempC(activity, h)
                     renderActiveTab()
                 })
             }
-            card.addView(row2)
         }
 
         addSectionCard(
@@ -506,7 +514,7 @@ class TouringMenuOverlay(
             "Shift Flash: " + TouringSettings.shiftRpm.toInt() + " RPM  •  Lean Mount Offset: " +
                 String.format(Locale.US, "%.1f°", TouringSettings.leanZeroOffsetDeg)
         ) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             for (rpm in intArrayOf(8500, 9000, 9500, 10000)) {
                 row.addView(makeToggleChip("${rpm / 1000.0}K", TouringSettings.shiftRpm.toInt() == rpm) {
                     TouringSettings.setShiftRpm(activity, rpm.toFloat())
@@ -518,7 +526,6 @@ class TouringMenuOverlay(
                 Toast.makeText(activity, String.format(Locale.US, "Lean zeroed (offset %.1f°)", off), Toast.LENGTH_SHORT).show()
                 renderActiveTab()
             })
-            card.addView(row)
         }
     }
 
@@ -527,7 +534,7 @@ class TouringMenuOverlay(
             "POWER & PERFORMANCE PROFILE  (Active: " + TouringSettings.powerProfileLabel() + ")",
             "ULTRA ECO: 12/2 FPS, GPS OFF  |  BALANCED: 20/4 FPS, 2.5s GPS  |  PERF: 30/5 FPS, 1s GPS"
         ) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             row.addView(makeToggleChip("ULTRA ECO", TouringSettings.powerProfile == TouringSettings.POWER_ULTRA_ECO) {
                 TouringSettings.setPowerProfile(activity, TouringSettings.POWER_ULTRA_ECO)
                 SuzukiBlePoller.refreshGpsConfig(activity)
@@ -548,14 +555,13 @@ class TouringMenuOverlay(
                 SuzukiBlePoller.refreshGpsConfig(activity)
                 renderActiveTab()
             })
-            card.addView(row)
         }
 
         addSectionCard(
             "USB IGNITION AUTO-SLEEP & DISPLAY",
             "Auto-sleeps BLE + OBD2 + GPS when switched USB power cuts off."
         ) { card ->
-            val row1 = makeButtonRow()
+            val row1 = makeScrollButtonRow(card)
             row1.addView(makeToggleChip("USB SLEEP", TouringSettings.usbSleepEnabled) {
                 TouringSettings.setUsbSleepEnabled(activity, !TouringSettings.usbSleepEnabled)
                 renderActiveTab()
@@ -566,9 +572,8 @@ class TouringMenuOverlay(
                     renderActiveTab()
                 })
             }
-            card.addView(row1)
 
-            val row2 = makeButtonRow()
+            val row2 = makeScrollButtonRow(card)
             val brtNames = arrayOf("BRT: AUTO", "BRT: 55%", "BRT: 100%")
             for (m in 0..2) {
                 row2.addView(makeToggleChip(brtNames[m], TouringSettings.brightnessMode == m) {
@@ -581,14 +586,13 @@ class TouringMenuOverlay(
                 TouringSettings.setBurnInShiftEnabled(activity, !TouringSettings.burnInShiftEnabled)
                 renderActiveTab()
             })
-            card.addView(row2)
         }
 
         val diag = "BLE Packets RX: #" + SuzukiBlePoller.rxPacketCount +
             "  |  OBD2: " + (if (Obd2Manager.isLive) String.format(Locale.US, "%.1f Hz", Obd2Manager.pollHz) else "OFFLINE") + "\n" +
             "BLE Trace: " + SuzukiBlePoller.getDebugLog()
         addSectionCard("DIAGNOSTICS & OTA UPDATES", diag) { card ->
-            val row = makeButtonRow()
+            val row = makeScrollButtonRow(card)
             row.addView(makeActionChip("CHECK OTA UPDATE", 0xFF38BDF8.toInt()) {
                 OtaUpdater.checkForUpdates(activity, manual = true)
             })
@@ -597,7 +601,6 @@ class TouringMenuOverlay(
                 SuzukiBlePoller.startScan(activity, autoConnectIfSaved = true)
                 Toast.makeText(activity, "Scanning for V-Strom cluster...", Toast.LENGTH_SHORT).show()
             })
-            card.addView(row)
         }
     }
 
@@ -652,10 +655,21 @@ class TouringMenuOverlay(
         return bodyTv
     }
 
-    private fun makeButtonRow(): LinearLayout = LinearLayout(activity).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, dp(4), 0, dp(2))
+    private fun makeScrollButtonRow(parent: LinearLayout): LinearLayout {
+        val hs = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        hs.addView(row)
+        parent.addView(hs, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        return row
     }
 
     private fun makeActionChip(label: String, textColor: Int, bgColor: Int = 0xFF132238.toInt(), onClick: () -> Unit): TextView {

@@ -35,15 +35,16 @@ object Obd2Manager {
     private const val TAG = "Obd2Manager"
     private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
 
-    const val SOCK_INSECURE = 0
-    const val SOCK_CH1 = 1
-    const val SOCK_SECURE = 2
+    const val SOCK_SEC_CH1 = 0
+    const val SOCK_INSEC_UUID = 1
+    const val SOCK_INSEC_CH1 = 2
+    const val SOCK_SEC_UUID = 3
 
     private val _state = MutableStateFlow<Obd2State>(Obd2State.Idle)
     val state: StateFlow<Obd2State> = _state.asStateFlow()
 
     @Volatile var isLive: Boolean = false
-    @Volatile var socketMode: Int = SOCK_INSECURE
+    @Volatile var socketMode: Int = SOCK_SEC_CH1
     @Volatile var cloneSafeMode: Boolean = true
     @Volatile var pollVoltageAtrv: Boolean = false
     @Volatile var pollExtraPids: Boolean = false
@@ -106,14 +107,15 @@ object Obd2Manager {
         "P0563" to "System Voltage High"
     )
 
-    fun socketModeLabel(): String = when (socketMode % 3) {
-        SOCK_CH1 -> "SOCK: CH1"
-        SOCK_SECURE -> "SOCK: SEC"
-        else -> "SOCK: INSEC"
+    fun socketModeLabel(): String = when (socketMode % 4) {
+        SOCK_INSEC_UUID -> "SOCK: INSEC"
+        SOCK_INSEC_CH1 -> "SOCK: IN-CH1"
+        SOCK_SEC_UUID -> "SOCK: SEC-UUID"
+        else -> "SOCK: SEC-CH1"
     }
 
     fun cycleSocketMode() {
-        socketMode = (socketMode + 1) % 3
+        socketMode = (socketMode + 1) % 4
     }
 
     private fun logTrace(msg: String) {
@@ -213,7 +215,6 @@ object Obd2Manager {
         running.set(true)
         _state.value = Obd2State.Connecting(targetName)
 
-        // Pause active BLE scan while SPP opens so single-radio phones don't starve Classic BT
         try { SuzukiBlePoller.stopScan(appCtx) } catch (_: Exception) {}
 
         val t = Thread {
@@ -256,25 +257,32 @@ object Obd2Manager {
         pendingClearDtcs.set(true)
     }
 
-    // Opens ONLY the selected socket type (avoids tripping Beken v2.1 state machine with failed pre-attempts)
     private fun openSingleSocket(device: BluetoothDevice): BluetoothSocket {
-        return when (socketMode % 3) {
-            SOCK_CH1 -> {
-                logTrace("CH1")
+        return when (socketMode % 4) {
+            SOCK_INSEC_UUID -> {
+                logTrace("INSEC")
+                val s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
+                s.connect()
+                s
+            }
+            SOCK_INSEC_CH1 -> {
+                logTrace("IN-CH1")
                 val m = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
                 val s = m.invoke(device, 1) as BluetoothSocket
                 s.connect()
                 s
             }
-            SOCK_SECURE -> {
-                logTrace("SEC")
+            SOCK_SEC_UUID -> {
+                logTrace("SEC-UUID")
                 val s = device.createRfcommSocketToServiceRecord(SPP_UUID)
                 s.connect()
                 s
             }
             else -> {
-                logTrace("INSEC")
-                val s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
+                // SECURE RFCOMM Channel 1: bypasses broken clone SDP while keeping PIN-1234 encryption active
+                logTrace("SEC-CH1")
+                val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                val s = m.invoke(device, 1) as BluetoothSocket
                 s.connect()
                 s
             }
@@ -296,7 +304,6 @@ object Obd2Manager {
             val input: InputStream = sock.inputStream
             val output: OutputStream = sock.outputStream
 
-            // Wait 350ms after RFCOMM open, then start directly with ATI -> ATE0 -> ATL0 -> ATSP6 (NO empty \r WAKE)
             Thread.sleep(350L)
             lastCmd = "ATI"
             val ati = sendCmdStrictPrompt(output, input, "ATI", 2000L)
@@ -311,7 +318,6 @@ object Obd2Manager {
             sendCmdStrictPrompt(output, input, "ATL0", 2000L)
             Thread.sleep(200L)
 
-            // Direct CAN 11-bit 500kbps (avoids slow SEARCHING... hunt on Suzuki BS6)
             lastCmd = "ATSP6"
             sendCmdStrictPrompt(output, input, "ATSP6", 2000L)
             Thread.sleep(200L)
@@ -334,7 +340,7 @@ object Obd2Manager {
             var rateSamples = 0
 
             while (running.get()) {
-                val gapMs = if (cloneSafeMode) 400L else 120L
+                val gapMs = if (cloneSafeMode) 350L else 100L
 
                 if (pendingReadDtcs.compareAndSet(true, false)) {
                     lastCmd = "03"
