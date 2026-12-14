@@ -104,6 +104,8 @@ object SuzukiBlePoller {
     private var handshakeStarted = false
     private var invertedChecksum = false
     @Volatile private var scanFoundLock = false
+                userDisconnected = false
+    @Volatile private var userDisconnected = false
 
     private fun logBle(msg: String) {
         bleLogs.offer(msg)
@@ -685,7 +687,7 @@ object SuzukiBlePoller {
                 if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
                     cleanupAfterDisconnect()
                     _state.value = ClusterBleState.Error("GATT " + status)
-                    appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2200L) }
+                    if (!userDisconnected) { appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2200L) } }
                     return@post
                 }
 
@@ -705,7 +707,7 @@ object SuzukiBlePoller {
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     cleanupAfterDisconnect()
                     _state.value = ClusterBleState.Idle
-                    appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2000L) }
+                    if (!userDisconnected) { appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2000L) } }
                 }
             }
         }
@@ -985,6 +987,7 @@ object SuzukiBlePoller {
     }
 
     fun disconnect() {
+        userDisconnected = true
         mainHandler.post {
             cleanupAfterDisconnect()
             _state.value = ClusterBleState.Idle

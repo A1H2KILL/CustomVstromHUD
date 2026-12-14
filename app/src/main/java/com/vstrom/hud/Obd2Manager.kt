@@ -44,7 +44,7 @@ object Obd2Manager {
     val state: StateFlow<Obd2State> = _state.asStateFlow()
 
     @Volatile var isLive: Boolean = false
-    @Volatile var socketMode: Int = SOCK_SEC_CH1
+    @Volatile var socketMode: Int = SOCK_SEC_UUID
     @Volatile var cloneSafeMode: Boolean = true
     @Volatile var pollVoltageAtrv: Boolean = false
     @Volatile var pollExtraPids: Boolean = false
@@ -340,7 +340,7 @@ object Obd2Manager {
             var rateSamples = 0
 
             while (running.get()) {
-                val gapMs = if (cloneSafeMode) 350L else 100L
+                val gapMs = if (cloneSafeMode) 220L else 60L
 
                 if (pendingReadDtcs.compareAndSet(true, false)) {
                     lastCmd = "03"
