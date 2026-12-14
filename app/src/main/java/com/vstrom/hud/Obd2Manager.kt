@@ -161,7 +161,8 @@ object Obd2Manager {
             return
         }
 
-        val targetMac = mac?.takeIf { it.isNotBlank() } ?: TouringSettings.obdMacAddress.takeIf { it.isNotBlank() }
+        val targetMac = mac?.takeIf { it.isNotBlank() }
+            ?: TouringSettings.obdMacAddress.takeIf { it.isNotBlank() }
             ?: getPairedDevices(appCtx).firstOrNull { looksLikeObd(it.first) }?.second
 
         if (targetMac.isNullOrBlank()) {
@@ -169,20 +170,22 @@ object Obd2Manager {
             return
         }
 
-        val targetName = name?.takeIf { it.isNotBlank() } ?: TouringSettings.obdDeviceName.takeIf { it.isNotBlank() } ?: "ELM327"
+        val targetName = name?.takeIf { it.isNotBlank() }
+            ?: TouringSettings.obdDeviceName.takeIf { it.isNotBlank() }
+            ?: "ELM327"
         TouringSettings.setObdDevice(appCtx, targetMac, targetName)
 
         disconnect()
         running.set(true)
         _state.value = Obd2State.Connecting(targetName)
 
-        workerThread = Thread {
+        val t = Thread {
             runSession(appCtx, adapter, targetMac, targetName)
-        }.apply {
-            name = "VStromObd2Poller"
-            isDaemon = true
-            start()
         }
+        t.name = "VStromObd2Poller"
+        t.isDaemon = true
+        workerThread = t
+        t.start()
     }
 
     fun disconnect() {
@@ -216,24 +219,31 @@ object Obd2Manager {
         pendingClearDtcs.set(true)
     }
 
+    private fun openBluetoothSocket(device: BluetoothDevice): BluetoothSocket {
+        return try {
+            val s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
+            s.connect()
+            s
+        } catch (_: Exception) {
+            val s2 = device.createRfcommSocketToServiceRecord(SPP_UUID)
+            s2.connect()
+            s2
+        }
+    }
+
     private fun runSession(context: Context, adapter: BluetoothAdapter, mac: String, displayName: String) {
-        var socket: BluetoothSocket? = null
+        var connectedSocket: BluetoothSocket? = null
         try {
             val device: BluetoothDevice = adapter.getRemoteDevice(mac)
             try { adapter.cancelDiscovery() } catch (_: Exception) {}
 
-            socket = try {
-                device.createInsecureRfcommSocketToServiceRecord(SPP_UUID).also { it.connect() }
-            } catch (_: Exception) {
-                try { socket?.close() } catch (_: Exception) {}
-                device.createRfcommSocketToServiceRecord(SPP_UUID).also { it.connect() }
-            }
-            activeSocket = socket
+            val sock = openBluetoothSocket(device)
+            connectedSocket = sock
+            activeSocket = sock
 
-            val input = socket.inputStream
-            val output = socket.outputStream
+            val input: InputStream = sock.inputStream
+            val output: OutputStream = sock.outputStream
 
-            // Fast ELM327 init tailored for Suzuki BS6 ISO 15765-4 CAN 11-bit 500 kbps
             sendCmd(output, input, "ATZ", 1200L)
             sendCmd(output, input, "ATE0", 400L)
             sendCmd(output, input, "ATL0", 400L)
@@ -241,7 +251,6 @@ object Obd2Manager {
             sendCmd(output, input, "ATH0", 400L)
             sendCmd(output, input, "ATAT2", 400L)
             sendCmd(output, input, "ATST19", 400L)
-            // Try CAN 500k (Protocol 6), fall back to Auto (0) if needed
             sendCmd(output, input, "ATSP6", 500L)
             val probe = sendCmd(output, input, "0100", 1800L)
             if (!probe.contains("4100", ignoreCase = true) && !probe.contains("41 00", ignoreCase = true)) {
@@ -255,7 +264,6 @@ object Obd2Manager {
             var rateSamples = 0
 
             while (running.get()) {
-                // Handle on-demand DTC read/clear requests immediately
                 if (pendingReadDtcs.compareAndSet(true, false)) {
                     val rawDtc = sendCmd(output, input, "03", 1600L)
                     val codes = parseDtcResponse(rawDtc)
@@ -276,7 +284,6 @@ object Obd2Manager {
                     dtcScanStatus = "DTC Clear (Mode 04) sent. Re-scan to confirm."
                 }
 
-                // Fast loop: RPM, Speed, TPS
                 val rpmResp = sendCmd(output, input, "010C1", 320L)
                 parsePidBytes(rpmResp, "0C", 2)?.let { b ->
                     liveRpm = (((b[0] shl 8) or b[1]) / 4).coerceIn(0, 12500)
@@ -296,7 +303,6 @@ object Obd2Manager {
                     liveTpsPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
                 }
 
-                // Rotating medium/slow PIDs so fast gauges stay silky smooth
                 when (cycle % 8) {
                     0 -> {
                         val tempResp = sendCmd(output, input, "01051", 320L)
@@ -375,7 +381,7 @@ object Obd2Manager {
         } finally {
             isLive = false
             pollHz = 0f
-            try { socket?.close() } catch (_: Exception) {}
+            try { connectedSocket?.close() } catch (_: Exception) {}
             activeSocket = null
             running.set(false)
             if (_state.value is Obd2State.Connected || _state.value is Obd2State.Connecting) {
@@ -441,7 +447,6 @@ object Obd2Manager {
         if (idx < 0) return emptyList()
         var payload = clean.substring(idx + 2)
 
-        // ISO 15765-4 CAN includes a 1-byte DTC count right after 0x43
         if (payload.length >= 2 && payload.length % 4 == 2) {
             payload = payload.substring(2)
         }
