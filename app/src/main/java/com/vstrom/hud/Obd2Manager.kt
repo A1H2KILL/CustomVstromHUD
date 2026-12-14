@@ -35,10 +35,15 @@ object Obd2Manager {
     private const val TAG = "Obd2Manager"
     private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
 
+    const val SOCK_INSECURE = 0
+    const val SOCK_CH1 = 1
+    const val SOCK_SECURE = 2
+
     private val _state = MutableStateFlow<Obd2State>(Obd2State.Idle)
     val state: StateFlow<Obd2State> = _state.asStateFlow()
 
     @Volatile var isLive: Boolean = false
+    @Volatile var socketMode: Int = SOCK_INSECURE
     @Volatile var cloneSafeMode: Boolean = true
     @Volatile var pollVoltageAtrv: Boolean = false
     @Volatile var pollExtraPids: Boolean = false
@@ -66,6 +71,7 @@ object Obd2Manager {
     private var workerThread: Thread? = null
     @Volatile private var activeSocket: BluetoothSocket? = null
     private var appContext: Context? = null
+    private var sessionStartMs: Long = 0L
 
     private val voltRegex = Regex("""(\d{1,2}\.\d)""")
 
@@ -100,8 +106,19 @@ object Obd2Manager {
         "P0563" to "System Voltage High"
     )
 
+    fun socketModeLabel(): String = when (socketMode % 3) {
+        SOCK_CH1 -> "SOCK: CH1"
+        SOCK_SECURE -> "SOCK: SEC"
+        else -> "SOCK: INSEC"
+    }
+
+    fun cycleSocketMode() {
+        socketMode = (socketMode + 1) % 3
+    }
+
     private fun logTrace(msg: String) {
-        traceQueue.offer(msg)
+        val dt = if (sessionStartMs > 0L) (System.currentTimeMillis() - sessionStartMs) else 0L
+        traceQueue.offer(msg + "(+" + dt + "ms)")
         while (traceQueue.size > 7) traceQueue.poll()
     }
 
@@ -192,8 +209,12 @@ object Obd2Manager {
 
         disconnect()
         traceQueue.clear()
+        sessionStartMs = System.currentTimeMillis()
         running.set(true)
         _state.value = Obd2State.Connecting(targetName)
+
+        // Pause active BLE scan while SPP opens so single-radio phones don't starve Classic BT
+        try { SuzukiBlePoller.stopScan(appCtx) } catch (_: Exception) {}
 
         val t = Thread {
             runSingleSession(appCtx, adapter, targetMac, targetName)
@@ -235,68 +256,76 @@ object Obd2Manager {
         pendingClearDtcs.set(true)
     }
 
-    private fun openBluetoothSocket(device: BluetoothDevice): BluetoothSocket {
-        var secSock: BluetoothSocket? = null
-        try {
-            logTrace("SPP secure...")
-            secSock = device.createRfcommSocketToServiceRecord(SPP_UUID)
-            secSock.connect()
-            return secSock
-        } catch (_: Exception) {
-            try { secSock?.close() } catch (_: Exception) {}
+    // Opens ONLY the selected socket type (avoids tripping Beken v2.1 state machine with failed pre-attempts)
+    private fun openSingleSocket(device: BluetoothDevice): BluetoothSocket {
+        return when (socketMode % 3) {
+            SOCK_CH1 -> {
+                logTrace("CH1")
+                val m = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                val s = m.invoke(device, 1) as BluetoothSocket
+                s.connect()
+                s
+            }
+            SOCK_SECURE -> {
+                logTrace("SEC")
+                val s = device.createRfcommSocketToServiceRecord(SPP_UUID)
+                s.connect()
+                s
+            }
+            else -> {
+                logTrace("INSEC")
+                val s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
+                s.connect()
+                s
+            }
         }
-        Thread.sleep(300L)
-        var insecSock: BluetoothSocket? = null
-        try {
-            logTrace("SPP insecure...")
-            insecSock = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
-            insecSock.connect()
-            return insecSock
-        } catch (_: Exception) {
-            try { insecSock?.close() } catch (_: Exception) {}
-        }
-        Thread.sleep(300L)
-        logTrace("SPP ch1...")
-        val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-        val ch1 = m.invoke(device, 1) as BluetoothSocket
-        ch1.connect()
-        return ch1
     }
 
     private fun runSingleSession(context: Context, adapter: BluetoothAdapter, mac: String, displayName: String) {
         var connectedSocket: BluetoothSocket? = null
         var lastCmd = "CONNECT"
         try {
+            try { adapter.cancelDiscovery() } catch (_: Exception) {}
             val device: BluetoothDevice = adapter.getRemoteDevice(mac)
-            val sock = openBluetoothSocket(device)
+            val sock = openSingleSocket(device)
             connectedSocket = sock
             activeSocket = sock
-            logTrace("SPP open")
+            sessionStartMs = System.currentTimeMillis()
+            logTrace("OPEN")
 
             val input: InputStream = sock.inputStream
             val output: OutputStream = sock.outputStream
 
-            // Soft prompt flush ONLY (NO ATZ — ATZ reboots single-chip Beken v2.1 BT SoCs)
-            Thread.sleep(300L)
-            lastCmd = "WAKE"
-            sendCmdStrictPrompt(output, input, "", 800L)
-            Thread.sleep(150L)
+            // Wait 350ms after RFCOMM open, then start directly with ATI -> ATE0 -> ATL0 -> ATSP6 (NO empty \r WAKE)
+            Thread.sleep(350L)
+            lastCmd = "ATI"
+            val ati = sendCmdStrictPrompt(output, input, "ATI", 2000L)
+            logTrace("ATI:" + cleanLog(ati, 10))
+            Thread.sleep(200L)
 
             lastCmd = "ATE0"
-            sendCmdStrictPrompt(output, input, "ATE0", 1800L)
-            Thread.sleep(150L)
+            sendCmdStrictPrompt(output, input, "ATE0", 2000L)
+            Thread.sleep(200L)
 
             lastCmd = "ATL0"
-            sendCmdStrictPrompt(output, input, "ATL0", 1800L)
-            Thread.sleep(150L)
+            sendCmdStrictPrompt(output, input, "ATL0", 2000L)
+            Thread.sleep(200L)
 
-            lastCmd = "ATSP0"
-            sendCmdStrictPrompt(output, input, "ATSP0", 1800L)
+            // Direct CAN 11-bit 500kbps (avoids slow SEARCHING... hunt on Suzuki BS6)
+            lastCmd = "ATSP6"
+            sendCmdStrictPrompt(output, input, "ATSP6", 2000L)
             Thread.sleep(200L)
 
             lastCmd = "0100"
-            val probe = sendCmdStrictPrompt(output, input, "0100", 4500L)
-            logTrace("0100:" + probe.replace("\r", "").replace("\n", "").replace(" ", "").take(14))
+            var probe = sendCmdStrictPrompt(output, input, "0100", 3500L)
+            if (!probe.contains("41", ignoreCase = true)) {
+                lastCmd = "ATSP0"
+                sendCmdStrictPrompt(output, input, "ATSP0", 2000L)
+                Thread.sleep(200L)
+                lastCmd = "0100"
+                probe = sendCmdStrictPrompt(output, input, "0100", 4500L)
+            }
+            logTrace("0100:" + cleanLog(probe, 12))
             Thread.sleep(250L)
 
             _state.value = Obd2State.Connected(displayName)
@@ -305,7 +334,7 @@ object Obd2Manager {
             var rateSamples = 0
 
             while (running.get()) {
-                val gapMs = if (cloneSafeMode) 320L else 90L
+                val gapMs = if (cloneSafeMode) 400L else 120L
 
                 if (pendingReadDtcs.compareAndSet(true, false)) {
                     lastCmd = "03"
@@ -331,10 +360,9 @@ object Obd2Manager {
                     Thread.sleep(gapMs)
                 }
 
-                // 1. Crank RPM (010C)
                 lastCmd = "010C"
-                val rpmResp = sendCmdStrictPrompt(output, input, "010C", 3200L)
-                if (cycle < 2) logTrace("0C:" + rpmResp.replace("\r", "").replace("\n", "").replace(" ", "").take(12))
+                val rpmResp = sendCmdStrictPrompt(output, input, "010C", 3000L)
+                if (cycle < 1) logTrace("0C:" + cleanLog(rpmResp, 10))
                 parsePidBytes(rpmResp, "0C", 2)?.let { b ->
                     liveRpm = (((b[0] shl 8) or b[1]) / 4).coerceIn(0, 12500)
                     isLive = true
@@ -342,10 +370,9 @@ object Obd2Manager {
                 }
                 Thread.sleep(gapMs)
 
-                // 2. ECU Speed (010D)
                 lastCmd = "010D"
-                val spdResp = sendCmdStrictPrompt(output, input, "010D", 3200L)
-                if (cycle < 2) logTrace("0D:" + spdResp.replace("\r", "").replace("\n", "").replace(" ", "").take(10))
+                val spdResp = sendCmdStrictPrompt(output, input, "010D", 3000L)
+                if (cycle < 1) logTrace("0D:" + cleanLog(spdResp, 8))
                 parsePidBytes(spdResp, "0D", 1)?.let { b ->
                     liveSpeedKmh = b[0].coerceIn(0, 220)
                     isLive = true
@@ -353,18 +380,18 @@ object Obd2Manager {
                 }
                 Thread.sleep(gapMs)
 
-                // 3. Rotating Mode 01 PIDs (ATRV skipped unless explicitly enabled by user)
                 when (cycle % 3) {
                     0 -> {
                         lastCmd = "0111"
-                        val tpsResp = sendCmdStrictPrompt(output, input, "0111", 3200L)
+                        val tpsResp = sendCmdStrictPrompt(output, input, "0111", 3000L)
+                        if (cycle == 0) logTrace("11:" + cleanLog(tpsResp, 8))
                         parsePidBytes(tpsResp, "11", 1)?.let { b ->
                             liveTpsPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
                         }
                     }
                     1 -> {
                         lastCmd = "0105"
-                        val tempResp = sendCmdStrictPrompt(output, input, "0105", 3200L)
+                        val tempResp = sendCmdStrictPrompt(output, input, "0105", 3000L)
                         parsePidBytes(tempResp, "05", 1)?.let { b ->
                             liveTempC = (b[0] - 40).coerceIn(-20, 160)
                         }
@@ -380,7 +407,7 @@ object Obd2Manager {
                             }
                         } else if (pollExtraPids) {
                             lastCmd = "0104"
-                            val loadResp = sendCmdStrictPrompt(output, input, "0104", 3200L)
+                            val loadResp = sendCmdStrictPrompt(output, input, "0104", 3000L)
                             parsePidBytes(loadResp, "04", 1)?.let { b ->
                                 liveLoadPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
                             }
@@ -417,6 +444,9 @@ object Obd2Manager {
         }
     }
 
+    private fun cleanLog(raw: String, maxLen: Int): String =
+        raw.replace("\r", "").replace("\n", "").replace(" ", "").take(maxLen)
+
     private fun sendCmdStrictPrompt(output: OutputStream, input: InputStream, cmd: String, maxWaitMs: Long): String {
         val drainBuf = ByteArray(128)
         while (input.available() > 0) {
@@ -449,7 +479,7 @@ object Obd2Manager {
         }
 
         if (!sawPrompt && running.get()) {
-            logTrace(cmd.ifEmpty { "WAKE" } + " slow->sync")
+            logTrace(cmd + " slow")
             Thread.sleep(400L)
             while (input.available() > 0) {
                 if (input.read(drainBuf) == -1) throw IOException("EOF on resync")
