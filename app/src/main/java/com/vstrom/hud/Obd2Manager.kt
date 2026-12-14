@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
@@ -180,7 +181,7 @@ object Obd2Manager {
         _state.value = Obd2State.Connecting(targetName)
 
         val t = Thread {
-            runSession(appCtx, adapter, targetMac, targetName)
+            runSessionWithRetry(appCtx, adapter, targetMac, targetName)
         }
         t.name = "VStromObd2Poller"
         t.isDaemon = true
@@ -231,8 +232,25 @@ object Obd2Manager {
         }
     }
 
-    private fun runSession(context: Context, adapter: BluetoothAdapter, mac: String, displayName: String) {
+    private fun runSessionWithRetry(context: Context, adapter: BluetoothAdapter, mac: String, displayName: String) {
+        var attempt = 0
+        while (running.get() && attempt < 4) {
+            attempt++
+            val hadLiveFrames = runSingleSession(context, adapter, mac, displayName)
+            if (!running.get()) break
+            if (hadLiveFrames) attempt = 1
+            _state.value = Obd2State.Connecting(displayName + " #" + attempt)
+            try { Thread.sleep(1200L) } catch (_: Exception) { break }
+        }
+        if (running.get()) {
+            running.set(false)
+            _state.value = Obd2State.Error("OBD DROPPED")
+        }
+    }
+
+    private fun runSingleSession(context: Context, adapter: BluetoothAdapter, mac: String, displayName: String): Boolean {
         var connectedSocket: BluetoothSocket? = null
+        var receivedAnyData = false
         try {
             val device: BluetoothDevice = adapter.getRemoteDevice(mac)
             try { adapter.cancelDiscovery() } catch (_: Exception) {}
@@ -244,28 +262,29 @@ object Obd2Manager {
             val input: InputStream = sock.inputStream
             val output: OutputStream = sock.outputStream
 
-            sendCmd(output, input, "ATZ", 1200L)
-            sendCmd(output, input, "ATE0", 400L)
-            sendCmd(output, input, "ATL0", 400L)
-            sendCmd(output, input, "ATS0", 400L)
-            sendCmd(output, input, "ATH0", 400L)
-            sendCmd(output, input, "ATAT2", 400L)
-            sendCmd(output, input, "ATST19", 400L)
-            sendCmd(output, input, "ATSP6", 500L)
-            val probe = sendCmd(output, input, "0100", 1800L)
+            // Standard ELM327 init (avoids ATAT2/ATST19 which crash v2.1 clone firmware)
+            sendCmd(output, input, "ATZ", 1400L)
+            Thread.sleep(150L)
+            sendCmd(output, input, "ATE0", 500L)
+            sendCmd(output, input, "ATL0", 500L)
+            sendCmd(output, input, "ATS0", 500L)
+            sendCmd(output, input, "ATH0", 500L)
+            sendCmd(output, input, "ATSP6", 600L)
+            val probe = sendCmd(output, input, "0100", 2000L)
             if (!probe.contains("4100", ignoreCase = true) && !probe.contains("41 00", ignoreCase = true)) {
-                sendCmd(output, input, "ATSP0", 500L)
-                sendCmd(output, input, "0100", 2200L)
+                sendCmd(output, input, "ATSP0", 600L)
+                sendCmd(output, input, "0100", 2500L)
             }
 
             _state.value = Obd2State.Connected(displayName)
             var cycle = 0
             var rateWindowStart = System.currentTimeMillis()
             var rateSamples = 0
+            var emptyCycles = 0
 
             while (running.get()) {
                 if (pendingReadDtcs.compareAndSet(true, false)) {
-                    val rawDtc = sendCmd(output, input, "03", 1600L)
+                    val rawDtc = sendCmd(output, input, "03", 1800L)
                     val codes = parseDtcResponse(rawDtc)
                     lastDtcs = codes
                     dtcScanStatus = if (codes.isEmpty()) {
@@ -279,80 +298,102 @@ object Obd2Manager {
                 }
 
                 if (pendingClearDtcs.compareAndSet(true, false)) {
-                    sendCmd(output, input, "04", 1500L)
+                    sendCmd(output, input, "04", 1600L)
                     lastDtcs = emptyList()
                     dtcScanStatus = "DTC Clear (Mode 04) sent. Re-scan to confirm."
                 }
 
-                val rpmResp = sendCmd(output, input, "010C1", 320L)
+                var gotSomethingThisCycle = false
+
+                // 1. RPM (every cycle)
+                val rpmResp = sendCmd(output, input, "010C1", 400L)
                 parsePidBytes(rpmResp, "0C", 2)?.let { b ->
                     liveRpm = (((b[0] shl 8) or b[1]) / 4).coerceIn(0, 12500)
                     isLive = true
+                    receivedAnyData = true
+                    gotSomethingThisCycle = true
                     lastFrameMs = System.currentTimeMillis()
                 }
+                Thread.sleep(25L)
 
-                val spdResp = sendCmd(output, input, "010D1", 300L)
+                // 2. Speed (every cycle)
+                val spdResp = sendCmd(output, input, "010D1", 400L)
                 parsePidBytes(spdResp, "0D", 1)?.let { b ->
                     liveSpeedKmh = b[0].coerceIn(0, 220)
                     isLive = true
+                    receivedAnyData = true
+                    gotSomethingThisCycle = true
                     lastFrameMs = System.currentTimeMillis()
                 }
+                Thread.sleep(25L)
 
-                val tpsResp = sendCmd(output, input, "01111", 300L)
-                parsePidBytes(tpsResp, "11", 1)?.let { b ->
-                    liveTpsPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
-                }
-
+                // 3. One rotating secondary PID per cycle (keeps clone UART buffer completely clear)
                 when (cycle % 8) {
-                    0 -> {
-                        val tempResp = sendCmd(output, input, "01051", 320L)
+                    0, 4 -> {
+                        val tpsResp = sendCmd(output, input, "01111", 400L)
+                        parsePidBytes(tpsResp, "11", 1)?.let { b ->
+                            liveTpsPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
+                            gotSomethingThisCycle = true
+                        }
+                    }
+                    1 -> {
+                        val tempResp = sendCmd(output, input, "01051", 400L)
                         parsePidBytes(tempResp, "05", 1)?.let { b ->
                             liveTempC = (b[0] - 40).coerceIn(-20, 160)
+                            gotSomethingThisCycle = true
                         }
                     }
                     2 -> {
-                        val vResp = sendCmd(output, input, "01421", 320L)
+                        val vResp = sendCmd(output, input, "01421", 400L)
                         val vBytes = parsePidBytes(vResp, "42", 2)
                         val v = if (vBytes != null) {
                             ((vBytes[0] shl 8) or vBytes[1]) / 1000f
                         } else {
-                            val atr = sendCmd(output, input, "ATRV", 320L)
+                            val atr = sendCmd(output, input, "ATRV", 400L)
                             voltRegex.find(atr)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
                         }
                         if (v in 8.0f..17.5f) {
                             liveVoltage = v
+                            gotSomethingThisCycle = true
                             ThermalAlertManager.checkVoltage(context, v, liveRpm)
                         }
                     }
                     3 -> {
-                        val loadResp = sendCmd(output, input, "01041", 300L)
+                        val loadResp = sendCmd(output, input, "01041", 400L)
                         parsePidBytes(loadResp, "04", 1)?.let { b ->
                             liveLoadPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
-                        }
-                    }
-                    4 -> {
-                        val stftResp = sendCmd(output, input, "01061", 300L)
-                        parsePidBytes(stftResp, "06", 1)?.let { b ->
-                            liveStftPct = ((b[0] - 128) * 100f / 128f)
+                            gotSomethingThisCycle = true
                         }
                     }
                     5 -> {
-                        val ltftResp = sendCmd(output, input, "01071", 300L)
-                        parsePidBytes(ltftResp, "07", 1)?.let { b ->
-                            liveLtftPct = ((b[0] - 128) * 100f / 128f)
+                        val stftResp = sendCmd(output, input, "01061", 400L)
+                        parsePidBytes(stftResp, "06", 1)?.let { b ->
+                            liveStftPct = ((b[0] - 128) * 100f / 128f)
+                            gotSomethingThisCycle = true
                         }
                     }
                     6 -> {
-                        val iatResp = sendCmd(output, input, "010F1", 300L)
-                        parsePidBytes(iatResp, "0F", 1)?.let { b ->
-                            liveIatC = (b[0] - 40).coerceIn(-30, 120)
+                        val ltftResp = sendCmd(output, input, "01071", 400L)
+                        parsePidBytes(ltftResp, "07", 1)?.let { b ->
+                            liveLtftPct = ((b[0] - 128) * 100f / 128f)
+                            gotSomethingThisCycle = true
                         }
                     }
                     7 -> {
-                        val ignResp = sendCmd(output, input, "010E1", 300L)
+                        val ignResp = sendCmd(output, input, "010E1", 400L)
                         parsePidBytes(ignResp, "0E", 1)?.let { b ->
                             liveTimingDeg = (b[0] / 2f) - 64f
+                            gotSomethingThisCycle = true
                         }
+                    }
+                }
+
+                if (gotSomethingThisCycle) {
+                    emptyCycles = 0
+                } else {
+                    emptyCycles++
+                    if (emptyCycles > 20) {
+                        throw IOException("ELM327 stopped responding")
                     }
                 }
 
@@ -367,32 +408,26 @@ object Obd2Manager {
                 }
 
                 val sleepMs = when (TouringSettings.powerProfile) {
-                    TouringSettings.POWER_ULTRA_ECO -> 80L
-                    TouringSettings.POWER_PERFORMANCE -> 10L
-                    else -> 28L
+                    TouringSettings.POWER_ULTRA_ECO -> 120L
+                    TouringSettings.POWER_PERFORMANCE -> 45L
+                    else -> 70L
                 }
                 Thread.sleep(sleepMs)
             }
         } catch (e: Exception) {
-            if (running.get()) {
-                Log.e(TAG, "OBD2 session error: " + e.message)
-                _state.value = Obd2State.Error("OBD ERR")
-            }
+            Log.e(TAG, "OBD2 session interrupted/closed: " + e.message)
         } finally {
             isLive = false
             pollHz = 0f
             try { connectedSocket?.close() } catch (_: Exception) {}
             activeSocket = null
-            running.set(false)
-            if (_state.value is Obd2State.Connected || _state.value is Obd2State.Connecting) {
-                _state.value = Obd2State.Idle
-            }
         }
+        return receivedAnyData
     }
 
     private fun sendCmd(output: OutputStream, input: InputStream, cmd: String, timeoutMs: Long): String {
         while (input.available() > 0) {
-            input.read()
+            if (input.read() == -1) throw IOException("Socket EOF")
         }
         output.write((cmd + "\r").toByteArray(Charsets.US_ASCII))
         output.flush()
@@ -402,12 +437,12 @@ object Obd2Manager {
         while (System.currentTimeMillis() < deadline && running.get()) {
             if (input.available() > 0) {
                 val ch = input.read()
-                if (ch == -1) break
+                if (ch == -1) throw IOException("Socket closed by ELM327")
                 val c = ch.toChar()
                 if (c == '>') break
                 sb.append(c)
             } else {
-                Thread.sleep(5L)
+                Thread.sleep(6L)
             }
         }
         return sb.toString()

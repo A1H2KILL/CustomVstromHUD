@@ -50,7 +50,6 @@ object SuzukiBlePoller {
     private const val END_BYTE: Byte = 0x7F
     private const val FF_BYTE: Byte = 0xFF.toByte()
     private const val MAX_REJECTED = 60
-    private const val SCAN_TIMEOUT_MS = 30_000L
 
     val SERVICE_UUID: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
     val CHAR_WRITE_UUID: UUID = UUID.fromString("0000fff1-0000-1000-8000-00805f9b34fb")
@@ -100,7 +99,6 @@ object SuzukiBlePoller {
     private var packetsVerified = false
     private var discoveryStarted = false
     private var invertedChecksum = false
-    private var powerSavingPrioritySet = false
 
     fun refreshGpsConfig(context: Context) {
         TouringSettings.load(context)
@@ -123,6 +121,9 @@ object SuzukiBlePoller {
         TouringSettings.load(context)
         if (TouringSettings.gpsEnabled) {
             startGpsIfAllowed(context.applicationContext)
+        }
+        if (_state.value is ClusterBleState.Idle) {
+            startScan(context.applicationContext, autoConnectIfSaved = true)
         }
     }
 
@@ -382,15 +383,8 @@ object SuzukiBlePoller {
         override fun run() {
             if (bluetoothGatt != null && writeChar != null) {
                 enqueueFrame(buildStatusFrame())
-                mainHandler.postDelayed(this, 2500L)
+                mainHandler.postDelayed(this, 2000L)
             }
-        }
-    }
-
-    private val scanTimeoutRunnable = Runnable {
-        if (activeScanCallback != null && _state.value is ClusterBleState.Scanning) {
-            appContext?.let { stopScan(it) }
-            _state.value = ClusterBleState.Idle
         }
     }
 
@@ -519,8 +513,9 @@ object SuzukiBlePoller {
 
             stopScan(appCtx)
 
+            // Low-latency foreground scan stops immediately once SBM010025770 is found
             val settings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .setReportDelay(0L)
                 .build()
 
@@ -550,7 +545,6 @@ object SuzukiBlePoller {
 
                 override fun onScanFailed(errorCode: Int) {
                     activeScanCallback = null
-                    mainHandler.removeCallbacks(scanTimeoutRunnable)
                     _state.value = ClusterBleState.Error("SCAN ERR " + errorCode)
                 }
             }
@@ -558,8 +552,6 @@ object SuzukiBlePoller {
             activeScanCallback = callback
             _state.value = ClusterBleState.Scanning
             scanner.startScan(null, settings, callback)
-            mainHandler.removeCallbacks(scanTimeoutRunnable)
-            mainHandler.postDelayed(scanTimeoutRunnable, SCAN_TIMEOUT_MS)
         } catch (_: SecurityException) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
         } catch (e: Exception) {
@@ -569,7 +561,6 @@ object SuzukiBlePoller {
     }
 
     fun stopScan(context: Context) {
-        mainHandler.removeCallbacks(scanTimeoutRunnable)
         val cb = activeScanCallback ?: return
         val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         try { manager?.adapter?.bluetoothLeScanner?.stopScan(cb) } catch (_: Exception) {}
@@ -608,7 +599,6 @@ object SuzukiBlePoller {
         lastBleSpeedMs = 0L
         bleSlopeKmhPerSec = 0f
         discoveryStarted = false
-        powerSavingPrioritySet = false
         invertedChecksum = displayName.length >= 2 && displayName[1].uppercaseChar() == 'A'
 
         _state.value = ClusterBleState.Connecting(displayName)
@@ -634,7 +624,8 @@ object SuzukiBlePoller {
             val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
             if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
                 cleanupAfterDisconnect()
-                appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2500L) }
+                _state.value = ClusterBleState.Error("BLE DROP " + status)
+                appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1500L) }
                 return
             }
 
@@ -651,7 +642,8 @@ object SuzukiBlePoller {
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 cleanupAfterDisconnect()
-                appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 2500L) }
+                _state.value = ClusterBleState.Idle
+                appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1500L) }
             }
         }
 
@@ -716,10 +708,6 @@ object SuzukiBlePoller {
                     val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
                     _state.value = ClusterBleState.Connected(name)
                 }
-                if (!powerSavingPrioritySet) {
-                    powerSavingPrioritySet = true
-                    try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) } catch (_: Exception) {}
-                }
             } else {
                 _state.value = ClusterBleState.Connecting("AUTH W-ERR " + status)
             }
@@ -765,7 +753,7 @@ object SuzukiBlePoller {
         enqueueFrame(buildStatusFrame())
 
         mainHandler.removeCallbacks(statusTickerRunnable)
-        mainHandler.postDelayed(statusTickerRunnable, 2500L)
+        mainHandler.postDelayed(statusTickerRunnable, 2000L)
     }
 
     private fun enqueueFrame(frame: ByteArray) {
@@ -824,10 +812,6 @@ object SuzukiBlePoller {
         rxPacketCount++
         val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
         packetsVerified = true
-        if (!powerSavingPrioritySet) {
-            powerSavingPrioritySet = true
-            try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) } catch (_: Exception) {}
-        }
         _state.value = ClusterBleState.Connected(name + " #" + rxPacketCount)
         parseBikeDataFrame(packet)
     }
@@ -936,7 +920,6 @@ object SuzukiBlePoller {
         lastBleSpeedMs = 0L
         bleSlopeKmhPerSec = 0f
         discoveryStarted = false
-        powerSavingPrioritySet = false
         closeGatt()
     }
 

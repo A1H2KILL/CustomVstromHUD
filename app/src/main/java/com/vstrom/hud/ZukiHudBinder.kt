@@ -35,6 +35,7 @@ object ZukiHudBinder {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var bleCollectJob: Job? = null
     private var obdCollectJob: Job? = null
+    private var boundActivityHash: Int = 0
 
     private fun applyBrightness(activity: Activity, mode: Int, ambientLux: Float? = null) {
         val lp = activity.window.attributes
@@ -80,6 +81,9 @@ object ZukiHudBinder {
 
     @SuppressLint("InvalidWakeLockTag")
     fun bind(activity: Activity) {
+        val actHash = System.identityHashCode(activity)
+        if (boundActivityHash == actHash) return
+        boundActivityHash = actHash
         TouringSettings.load(activity)
         MaintenanceAndTripManager.loadBestTimes(activity)
 
@@ -291,12 +295,14 @@ object ZukiHudBinder {
                 }
                 override fun onActivityPaused(a: Activity) {
                     if (a === activity) {
+                        if (boundActivityHash == actHash) boundActivityHash = 0
                         cockpitView.setRenderPaused(true)
                         SuzukiBlePoller.pauseSensors()
                     }
                 }
                 override fun onActivityDestroyed(a: Activity) {
                     if (a === activity) {
+                        if (boundActivityHash == actHash) boundActivityHash = 0
                         bleCollectJob?.cancel()
                         obdCollectJob?.cancel()
                         uiHandler.removeCallbacks(sleepTick)
