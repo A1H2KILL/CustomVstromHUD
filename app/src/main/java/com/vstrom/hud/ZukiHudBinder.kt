@@ -2,7 +2,6 @@ package com.vstrom.hud
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -23,48 +22,38 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 object ZukiHudBinder {
-    private const val PREFS_NAME = "vstrom_cockpit_prefs"
-    private const val KEY_BRT_MODE = "brightness_mode"
-    private const val KEY_USB_IGN_SLEEP = "usb_ignition_sleep"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var stateCollectJob: Job? = null
 
-    private fun applyBrightness(activity: Activity, mode: Int, ambientLux: Float? = null): String {
+    private fun applyBrightness(activity: Activity, mode: Int, ambientLux: Float? = null) {
         val lp = activity.window.attributes
-        val label = when (mode % 3) {
-            1 -> {
-                lp.screenBrightness = 0.55f
-                "BRT: 55%"
-            }
-            2 -> {
-                lp.screenBrightness = 1.0f
-                "BRT: 100%"
-            }
+        when (mode % 3) {
+            1 -> lp.screenBrightness = 0.55f
+            2 -> lp.screenBrightness = 1.0f
             else -> {
-                if (ambientLux != null) {
-                    lp.screenBrightness = when {
+                lp.screenBrightness = if (ambientLux != null) {
+                    when {
                         ambientLux > 3000f -> 1.0f
                         ambientLux > 400f -> 0.72f
                         ambientLux < 30f -> 0.25f
                         else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                     }
                 } else {
-                    lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                 }
-                "BRT: AUTO"
             }
         }
         activity.window.attributes = lp
-        return label
     }
 
     fun requestMissingPermissions(activity: Activity) {
@@ -89,6 +78,9 @@ object ZukiHudBinder {
 
     @SuppressLint("InvalidWakeLockTag")
     fun bind(activity: Activity) {
+        TouringSettings.load(activity)
+        MaintenanceAndTripManager.loadBestTimes(activity)
+
         try {
             if (Build.VERSION.SDK_INT >= 27) {
                 activity.setShowWhenLocked(true)
@@ -97,10 +89,7 @@ object ZukiHudBinder {
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } catch (_: Exception) {}
 
-        val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        var brtMode = prefs.getInt(KEY_BRT_MODE, 0)
-        val initialBrtLabel = applyBrightness(activity, brtMode)
-
+        applyBrightness(activity, TouringSettings.brightnessMode)
         requestMissingPermissions(activity)
         ThermalAlertManager.init(activity)
         OtaUpdater.checkForUpdates(activity, manual = false)
@@ -120,25 +109,20 @@ object ZukiHudBinder {
             )
             cockpitView.requestFocus()
 
+            // Minimal 3-pill top HUD bar (uncluttered cockpit)
             val topBar = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(10, 8, 10, 4)
+                setPadding(12, 8, 12, 4)
             }
 
             val zukiPill = makePill(activity, "ZUKI SCAN...", 0xFF38BDF8.toInt())
             val themePill = makePill(activity, cockpitView.currentTheme.label, 0xFFE2E8F0.toInt())
-            val navPill = makePill(activity, "NAV", 0xFF94A3B8.toInt())
-            val hubPill = makePill(activity, "HUB", 0xFF38BDF8.toInt())
-            val brtPill = makePill(activity, initialBrtLabel, 0xFFF59E0B.toInt())
-            val otaPill = makePill(activity, "OTA", 0xFF94A3B8.toInt())
+            val menuPill = makePill(activity, "MENU ☰", 0xFF00E5FF.toInt())
 
             topBar.addView(zukiPill)
             topBar.addView(themePill)
-            topBar.addView(navPill)
-            topBar.addView(hubPill)
-            topBar.addView(brtPill)
-            topBar.addView(otaPill)
+            topBar.addView(menuPill)
 
             val barLp = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -147,7 +131,25 @@ object ZukiHudBinder {
             )
             content.addView(topBar, barLp)
 
-            // USB Ignition Off sleep banner (hidden unless key-off triggers countdown)
+            // 5-Tab Automotive Command Center Overlay
+            val menuOverlay = TouringMenuOverlay(
+                activity = activity,
+                cockpitView = cockpitView,
+                onBrightnessChanged = { mode -> applyBrightness(activity, mode) },
+                onClosed = {
+                    cockpitView.setRenderPaused(false)
+                    cockpitView.requestFocus()
+                }
+            )
+            content.addView(
+                menuOverlay,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+
+            // USB Ignition Off sleep countdown banner
             val sleepBanner = TextView(activity).apply {
                 visibility = View.GONE
                 textSize = 13f
@@ -166,34 +168,13 @@ object ZukiHudBinder {
             ).apply { bottomMargin = 28 }
             content.addView(sleepBanner, sleepLp)
 
-            fun refreshNavPill() {
-                val perm = MapsNavState.isListenerEnabled(activity)
-                val on = MapsNavState.isForwardingEnabled(activity)
-                when {
-                    !perm -> {
-                        navPill.text = "NAV: GRANT"
-                        navPill.setTextColor(0xFFF59E0B.toInt())
-                    }
-                    on -> {
-                        navPill.text = "NAV: ON"
-                        navPill.setTextColor(0xFF10B981.toInt())
-                    }
-                    else -> {
-                        navPill.text = "NAV: OFF"
-                        navPill.setTextColor(0xFF94A3B8.toInt())
-                    }
-                }
-            }
-            refreshNavPill()
-
             cockpitView.onThemeCycled = { t -> themePill.text = t.label }
             cockpitView.onAmbientLuxChanged = { lux ->
-                if (brtMode % 3 == 0 && sleepBanner.visibility != View.VISIBLE) {
+                if (TouringSettings.brightnessMode % 3 == 0 && sleepBanner.visibility != View.VISIBLE) {
                     applyBrightness(activity, 0, lux)
                 }
             }
 
-            // USB Ignition Auto-Sleep countdown logic
             var sleepCountdown = 0
             var inUsbSleep = false
 
@@ -207,6 +188,7 @@ object ZukiHudBinder {
                     } else {
                         sleepBanner.visibility = View.GONE
                         inUsbSleep = true
+                        menuOverlay.visibility = View.GONE
                         cockpitView.setRenderPaused(true)
                         SuzukiBlePoller.enterUsbSleepMode()
                         try {
@@ -236,8 +218,10 @@ object ZukiHudBinder {
                         wl?.acquire(2500L)
                         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     } catch (_: Exception) {}
-                    applyBrightness(activity, brtMode)
-                    cockpitView.setRenderPaused(false)
+                    applyBrightness(activity, TouringSettings.brightnessMode)
+                    if (menuOverlay.visibility != View.VISIBLE) {
+                        cockpitView.setRenderPaused(false)
+                    }
                     SuzukiBlePoller.exitUsbSleepMode(activity)
                 }
             }
@@ -247,12 +231,11 @@ object ZukiHudBinder {
             val usbPowerReceiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     val action = intent?.action ?: return
-                    val usbEnabled = prefs.getBoolean(KEY_USB_IGN_SLEEP, true)
-                    if (!usbEnabled) return
+                    if (!TouringSettings.usbSleepEnabled) return
 
                     if (action == Intent.ACTION_POWER_DISCONNECTED) {
                         uiHandler.removeCallbacks(sleepTick)
-                        sleepCountdown = 8
+                        sleepCountdown = TouringSettings.usbSleepDelaySec
                         uiHandler.post(sleepTick)
                     } else if (action == Intent.ACTION_POWER_CONNECTED) {
                         cancelUsbSleep(resumeNow = true)
@@ -283,39 +266,18 @@ object ZukiHudBinder {
                 themePill.text = next.label
             }
 
-            navPill.setOnClickListener {
-                if (!MapsNavState.isListenerEnabled(activity)) {
-                    Toast.makeText(activity, "Enable VStrom HUD in Notification Access for Google Maps T-to-T", Toast.LENGTH_LONG).show()
-                    MapsNavState.openListenerSettings(activity)
-                } else {
-                    val nextOn = !MapsNavState.isForwardingEnabled(activity)
-                    MapsNavState.setForwardingEnabled(activity, nextOn)
-                    refreshNavPill()
-                }
-            }
-
-            hubPill.setOnClickListener {
-                showTouringHubDialog(activity, prefs, cockpitView)
-            }
-
-            brtPill.setOnClickListener {
-                brtMode = (brtMode + 1) % 3
-                prefs.edit().putInt(KEY_BRT_MODE, brtMode).apply()
-                brtPill.text = applyBrightness(activity, brtMode)
-            }
-
-            otaPill.setOnClickListener {
-                OtaUpdater.checkForUpdates(activity, manual = true)
+            menuPill.setOnClickListener {
+                cockpitView.setRenderPaused(true)
+                menuOverlay.showMenu()
             }
 
             val lifecycleCb = object : Application.ActivityLifecycleCallbacks {
                 override fun onActivityResumed(a: Activity) {
-                    if (a === activity) {
-                        refreshNavPill()
-                        if (!inUsbSleep) {
+                    if (a === activity && !inUsbSleep) {
+                        if (menuOverlay.visibility != View.VISIBLE) {
                             cockpitView.setRenderPaused(false)
-                            SuzukiBlePoller.resumeSensors(activity)
                         }
+                        SuzukiBlePoller.resumeSensors(activity)
                     }
                 }
                 override fun onActivityPaused(a: Activity) {
@@ -326,6 +288,7 @@ object ZukiHudBinder {
                 }
                 override fun onActivityDestroyed(a: Activity) {
                     if (a === activity) {
+                        stateCollectJob?.cancel()
                         uiHandler.removeCallbacks(sleepTick)
                         try { activity.unregisterReceiver(usbPowerReceiver) } catch (_: Exception) {}
                         activity.application.unregisterActivityLifecycleCallbacks(this)
@@ -338,7 +301,8 @@ object ZukiHudBinder {
             }
             activity.application.registerActivityLifecycleCallbacks(lifecycleCb)
 
-            scope.launch {
+            stateCollectJob?.cancel()
+            stateCollectJob = scope.launch {
                 SuzukiBlePoller.state.collect { bleState ->
                     when (bleState) {
                         is ClusterBleState.Idle -> {
@@ -371,104 +335,12 @@ object ZukiHudBinder {
         }
     }
 
-    private fun showTouringHubDialog(
-        activity: Activity,
-        prefs: android.content.SharedPreferences,
-        cockpitView: RealDashCockpitView
-    ) {
-        val usbOn = prefs.getBoolean(KEY_USB_IGN_SLEEP, true)
-        val gpsOn = SuzukiBlePoller.isGpsEnabled(activity)
-        val audioOn = ThermalAlertManager.isEnabled(activity)
-        val demoOn = cockpitView.demoMode
-
-        val options = arrayOf(
-            "Ride Tracker & Export GPX/CSV",
-            "Maintenance Tracker (Reset Chain / Oil / Filter)",
-            "USB Ignition Auto-Sleep: " + (if (usbOn) "ON" else "OFF"),
-            "GPS Speed Assist: " + (if (gpsOn) "ON" else "OFF"),
-            "Intercom Thermal/Fuel Alerts: " + (if (audioOn) "ON" else "OFF"),
-            "Test Voice Telemetry Readout",
-            "Demo Mode: " + (if (demoOn) "ON" else "OFF")
-        )
-
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("V-Strom Touring Hub")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> showRideTrackerDialog(activity)
-                    1 -> showMaintenanceDialog(activity)
-                    2 -> {
-                        val next = !usbOn
-                        prefs.edit().putBoolean(KEY_USB_IGN_SLEEP, next).apply()
-                        Toast.makeText(activity, "USB Ignition Sleep: " + (if (next) "ON" else "OFF"), Toast.LENGTH_SHORT).show()
-                    }
-                    3 -> {
-                        val next = !gpsOn
-                        SuzukiBlePoller.setGpsEnabled(activity, next)
-                        Toast.makeText(activity, "GPS Speed Assist: " + (if (next) "ON" else "OFF"), Toast.LENGTH_SHORT).show()
-                    }
-                    4 -> {
-                        val next = !audioOn
-                        ThermalAlertManager.setEnabled(activity, next)
-                        Toast.makeText(activity, "Audio Alerts: " + (if (next) "ON" else "OFF"), Toast.LENGTH_SHORT).show()
-                    }
-                    5 -> {
-                        val snap = cockpitView.getDisplaySnapshot()
-                        ThermalAlertManager.speakStatusSummary(activity, snap.first, snap.second, snap.third)
-                    }
-                    6 -> {
-                        cockpitView.demoMode = !demoOn
-                    }
-                }
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showRideTrackerDialog(activity: Activity) {
-        val msg = "CURRENT RIDE:\n" + MaintenanceAndTripManager.getRideSummaryLine() +
-            "\n\nRECENT RIDES:\n" + MaintenanceAndTripManager.getRideHistory(activity)
-
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Ride Tracker")
-            .setMessage(msg)
-            .setPositiveButton("Export GPX/CSV") { _, _ ->
-                val res = MaintenanceAndTripManager.exportRideLogs(activity)
-                Toast.makeText(activity, res, Toast.LENGTH_LONG).show()
-            }
-            .setNeutralButton("Save & Reset") { _, _ ->
-                MaintenanceAndTripManager.resetSession(activity, saveHistoryFirst = true)
-                Toast.makeText(activity, "Ride saved & counter reset", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showMaintenanceDialog(activity: Activity) {
-        val odo = if (SuzukiBlePoller.liveOdoKm > 0) SuzukiBlePoller.liveOdoKm else MaintenanceAndTripManager.lastKnownOdoKm
-        val items = MaintenanceAndTripManager.getMaintenanceStatus(activity, odo)
-        val labels = items.map { st ->
-            val remTxt = if (st.remainingKm <= 0) "OVERDUE by " + (-st.remainingKm) + " km" else st.remainingKm.toString() + " km left"
-            st.label + " (" + st.intervalKm + " km) — " + remTxt
-        }.toTypedArray()
-
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Maintenance (ODO: " + odo + " km)\nTap an item to mark serviced")
-            .setItems(labels) { _, idx ->
-                val chosen = items[idx]
-                MaintenanceAndTripManager.markServiced(activity, chosen.key, odo)
-                Toast.makeText(activity, chosen.label + " reset at " + odo + " km", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
     private fun makePill(activity: Activity, label: String, color: Int): TextView {
         return TextView(activity).apply {
             text = label
-            textSize = 10.5f
+            textSize = 11f
             setTextColor(color)
-            setPadding(16, 8, 16, 8)
+            setPadding(18, 9, 18, 9)
             background = GradientDrawable().apply {
                 setColor(0xDD080D18.toInt())
                 cornerRadius = 32f

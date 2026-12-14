@@ -13,9 +13,6 @@ import kotlin.math.floor
 
 object MapsNavState {
 
-    private const val PREFS_NAME = "vstrom_touring_prefs"
-    private const val KEY_NAV_FORWARD = "maps_nav_forward_enabled"
-
     @Volatile var active: Boolean = false
     @Volatile var iconId: Int = 8
     @Volatile var arrowGlyph: String = "↑"
@@ -42,12 +39,13 @@ object MapsNavState {
         } catch (_: Exception) {}
     }
 
-    fun isForwardingEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_NAV_FORWARD, true)
+    fun isForwardingEnabled(context: Context): Boolean {
+        TouringSettings.load(context)
+        return TouringSettings.mapsNavForwardEnabled
+    }
 
     fun setForwardingEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_NAV_FORWARD, enabled).apply()
+        TouringSettings.setMapsNavForward(context, enabled)
         if (!enabled) {
             clear(pushStopToDash = true)
         }
@@ -72,7 +70,6 @@ object MapsNavState {
         }
     }
 
-    // Exact DashDistance formatting from Zuki_Nav
     fun formatDashDistance(meters: Double, floorTo10: Boolean): Pair<String, Char> {
         var m = if (meters.isNaN() || meters < 0.0) 0.0 else meters
         if (floorTo10 && m > 0.0) m = floor(m / 10.0) * 10.0
@@ -126,17 +123,14 @@ class MapsNavListenerService : NotificationListenerService() {
         if (!MapsNavState.isForwardingEnabled(applicationContext)) return
 
         val extras = sbn.notification?.extras ?: return
+        val isOngoing = (sbn.notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        if (!isOngoing) return
+
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val sub = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
         val big = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
-
-        val combined = listOf(title, text, sub, big).filter { it.isNotBlank() }.joinToString(" | ")
-        if (combined.isBlank()) return
-
-        // Ignore non-navigation Maps notifications (e.g. review prompts, timeline)
-        val isOngoing = (sbn.notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
-        if (!isOngoing) return
+        if (title.isBlank() && text.isBlank() && big.isBlank()) return
 
         val titleDist = parseMeters(title)
         val textDist = parseMeters(text)
@@ -212,7 +206,6 @@ class MapsNavListenerService : NotificationListenerService() {
         return m.value
     }
 
-    // Maps Google Maps text onto Suzuki Ride Connect ClusterIcon IDs (India LHT)
     private fun mapInstructionToClusterIcon(raw: String): Pair<Int, String> {
         val s = raw.lowercase(Locale.US)
         return when {

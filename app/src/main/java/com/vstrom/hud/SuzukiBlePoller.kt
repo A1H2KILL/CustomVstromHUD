@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Calendar
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.math.abs
@@ -43,7 +44,6 @@ object SuzukiBlePoller {
     private const val KEY_SAVED_MAC = "saved_cluster_mac"
     private const val KEY_SAVED_NAME = "saved_cluster_name"
     private const val KEY_FIRST_PAIR_DONE = "first_pair_done"
-    private const val KEY_GPS_ENABLED = "gps_assist_enabled"
 
     private const val FRAME_SIZE = 30
     private const val START_BYTE: Byte = 0xA5.toByte()
@@ -61,6 +61,7 @@ object SuzukiBlePoller {
     @Volatile var liveSpeedKmh: Int = 0
     @Volatile var liveOdoKm: Int = 0
     @Volatile var liveTripAKm: Double = 0.0
+    @Volatile var liveTripBKm: Double = 0.0
     @Volatile var liveFuelBars: Int = -1
     @Volatile var liveEngineTempC: Int = -1
     @Volatile var rxPacketCount: Int = 0
@@ -70,8 +71,9 @@ object SuzukiBlePoller {
     @Volatile var gpsTrendKmhPerSec: Float = 0f
     @Volatile var lastBleSpeedMs: Long = 0L
     @Volatile var bleSlopeKmhPerSec: Float = 0f
-    @Volatile var gpsEnabled: Boolean = true
-        private set
+
+    val gpsEnabled: Boolean
+        get() = TouringSettings.gpsEnabled
 
     private var gpsStarted = false
     private var locationManager: LocationManager? = null
@@ -100,18 +102,12 @@ object SuzukiBlePoller {
     private var invertedChecksum = false
     private var powerSavingPrioritySet = false
 
-    fun isGpsEnabled(context: Context): Boolean {
-        gpsEnabled = prefs(context).getBoolean(KEY_GPS_ENABLED, true)
-        return gpsEnabled
-    }
-
-    fun setGpsEnabled(context: Context, enabled: Boolean) {
-        gpsEnabled = enabled
-        prefs(context).edit().putBoolean(KEY_GPS_ENABLED, enabled).apply()
-        if (enabled) {
+    fun refreshGpsConfig(context: Context) {
+        TouringSettings.load(context)
+        stopGps()
+        if (TouringSettings.gpsEnabled) {
             startGpsIfAllowed(context.applicationContext)
         } else {
-            stopGps()
             liveGpsSpeedKmh = -1f
             gpsTrendKmhPerSec = 0f
         }
@@ -124,7 +120,8 @@ object SuzukiBlePoller {
 
     fun resumeSensors(context: Context) {
         appContext = context.applicationContext
-        if (isGpsEnabled(context)) {
+        TouringSettings.load(context)
+        if (TouringSettings.gpsEnabled) {
             startGpsIfAllowed(context.applicationContext)
         }
     }
@@ -137,7 +134,8 @@ object SuzukiBlePoller {
 
     fun exitUsbSleepMode(context: Context) {
         appContext = context.applicationContext
-        if (isGpsEnabled(context)) {
+        TouringSettings.load(context)
+        if (TouringSettings.gpsEnabled) {
             startGpsIfAllowed(context.applicationContext)
         }
         startScan(context.applicationContext, autoConnectIfSaved = true)
@@ -146,11 +144,11 @@ object SuzukiBlePoller {
     fun getPredictedBikeSpeedKmh(): Float {
         if (!hasLiveData) return 0f
         val base = liveSpeedKmh.toFloat()
-        if (base <= 0f && (!gpsEnabled || liveGpsSpeedKmh < 2.5f)) return 0f
+        if (base <= 0f && (!TouringSettings.gpsEnabled || liveGpsSpeedKmh < 2.5f)) return 0f
         val now = System.currentTimeMillis()
         val elapsedSec = ((now - lastBleSpeedMs).coerceAtLeast(0L).toFloat() / 1000f).coerceAtMost(5.2f)
 
-        val gpsFresh = gpsEnabled && liveGpsSpeedKmh >= 0f && (now - lastGpsFixMs) < 5000L
+        val gpsFresh = TouringSettings.gpsEnabled && liveGpsSpeedKmh >= 0f && (now - lastGpsFixMs) < 5000L
         var slope = bleSlopeKmhPerSec * 0.65f
 
         if (gpsFresh) {
@@ -195,12 +193,17 @@ object SuzukiBlePoller {
     }
 
     private fun startGpsIfAllowed(context: Context) {
-        if (!gpsEnabled || gpsStarted || !hasRequiredPermissions(context)) return
+        if (!TouringSettings.gpsEnabled || gpsStarted || !hasRequiredPermissions(context)) return
         try {
             val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
             locationManager = lm
             if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2000L, 2f, gpsListener, Looper.getMainLooper())
+                val (minTime, minDist) = when (TouringSettings.powerProfile) {
+                    TouringSettings.POWER_PERFORMANCE -> 1000L to 1f
+                    TouringSettings.POWER_ULTRA_ECO -> 4000L to 5f
+                    else -> 2500L to 3f
+                }
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, minTime, minDist, gpsListener, Looper.getMainLooper())
                 gpsStarted = true
             }
         } catch (_: Exception) {}
@@ -250,9 +253,19 @@ object SuzukiBlePoller {
         f[1] = '3'.code.toByte()
         f[2] = '1'.code.toByte()
         f[3] = 'N'.code.toByte()
-        f[4] = FF_BYTE
-        f[5] = FF_BYTE
-        f[6] = FF_BYTE
+
+        val alertKmh = TouringSettings.clusterSpeedAlertKmh
+        if (alertKmh in 1..999) {
+            val s = String.format(Locale.US, "%03d", alertKmh)
+            f[4] = s[0].code.toByte()
+            f[5] = s[1].code.toByte()
+            f[6] = s[2].code.toByte()
+        } else {
+            f[4] = FF_BYTE
+            f[5] = FF_BYTE
+            f[6] = FF_BYTE
+        }
+
         f[7] = '3'.code.toByte()
 
         val cal = Calendar.getInstance()
@@ -260,7 +273,7 @@ object SuzukiBlePoller {
         val h12 = if (h24 % 12 == 0) 12 else h24 % 12
         val min = cal.get(Calendar.MINUTE)
         val sec = cal.get(Calendar.SECOND)
-        val clockStr = String.format("%02d%02d%02d", h12, min, sec)
+        val clockStr = String.format(Locale.US, "%02d%02d%02d", h12, min, sec)
         for (i in 0 until 6) {
             f[8 + i] = clockStr[i].code.toByte()
         }
@@ -279,7 +292,42 @@ object SuzukiBlePoller {
         return sealFrame(f)
     }
 
-    // Exact 30-byte Navigation frame (?1) matching Zuki_Nav / Suzuki Ride Connect
+    fun pushRiderProfileToDash() {
+        if (bluetoothGatt == null || writeChar == null) return
+        mainHandler.post {
+            enqueueFrame(buildHelloFrame(TouringSettings.riderName, false))
+            enqueueFrame(buildStatusFrame())
+        }
+    }
+
+    fun sendDashTextPing(top4: String = "0050", mid6: String = "VSTROM", bot4: String = "LIVE") {
+        if (bluetoothGatt == null || writeChar == null) return
+        val f = ByteArray(FRAME_SIZE)
+        f[0] = START_BYTE
+        f[1] = '1'.code.toByte()
+        f[2] = 8.toByte()
+        f[3] = FF_BYTE
+        val t4 = top4.uppercase(Locale.US).take(4).padEnd(4, ' ')
+        val m6 = mid6.uppercase(Locale.US).take(6).padEnd(6, ' ')
+        val b4 = bot4.uppercase(Locale.US).take(4).padEnd(4, ' ')
+        for (i in 0 until 4) f[4 + i] = t4[i].code.toByte()
+        f[8] = 'M'.code.toByte()
+        for (i in 0 until 6) f[9 + i] = m6[i].code.toByte()
+        f[15] = FF_BYTE; f[16] = FF_BYTE; f[17] = FF_BYTE
+        for (i in 0 until 4) f[18 + i] = b4[i].code.toByte()
+        f[22] = 'M'.code.toByte()
+        f[23] = '1'.code.toByte()
+        f[24] = '1'.code.toByte()
+        f[25] = FF_BYTE; f[26] = FF_BYTE; f[27] = FF_BYTE
+        val frame = sealFrame(f)
+        mainHandler.post {
+            enqueueFrame(frame)
+            mainHandler.postDelayed({
+                sendNavigationFrame(8, "0000", 'M', "000000", "0000", 'M', active = false)
+            }, 4000L)
+        }
+    }
+
     fun sendNavigationFrame(
         iconId: Int,
         toTurnDigits: String,
@@ -313,7 +361,7 @@ object SuzukiBlePoller {
         f[17] = FF_BYTE
         for (i in 0 until 4) f[18 + i] = dRem[i].code.toByte()
         f[22] = remUnit.code.toByte()
-        f[23] = '1'.code.toByte() // NavStatus.OK
+        f[23] = '1'.code.toByte()
         f[24] = (if (active) '1' else '0').code.toByte()
         f[25] = FF_BYTE
         f[26] = FF_BYTE
@@ -321,7 +369,6 @@ object SuzukiBlePoller {
         val frame = sealFrame(f)
 
         mainHandler.post {
-            // Replace any older queued nav frame so the dash always gets the freshest turn
             val iter = writeQueue.iterator()
             while (iter.hasNext()) {
                 val q = iter.next()
@@ -335,7 +382,7 @@ object SuzukiBlePoller {
         override fun run() {
             if (bluetoothGatt != null && writeChar != null) {
                 enqueueFrame(buildStatusFrame())
-                mainHandler.postDelayed(this, 2000L)
+                mainHandler.postDelayed(this, 2500L)
             }
         }
     }
@@ -408,7 +455,8 @@ object SuzukiBlePoller {
 
     fun init(context: Context) {
         appContext = context.applicationContext
-        isGpsEnabled(context)
+        TouringSettings.load(context)
+        MaintenanceAndTripManager.loadBestTimes(context)
         ThermalAlertManager.init(context.applicationContext)
         if (!hasRequiredPermissions(context)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
@@ -434,7 +482,7 @@ object SuzukiBlePoller {
     fun startScan(context: Context, autoConnectIfSaved: Boolean = true) {
         val appCtx = context.applicationContext
         appContext = appCtx
-        isGpsEnabled(appCtx)
+        TouringSettings.load(appCtx)
         if (!hasRequiredPermissions(appCtx)) {
             _state.value = ClusterBleState.Error("GRANT BT PERM")
             return
@@ -576,7 +624,7 @@ object SuzukiBlePoller {
     }
 
     private fun isStandardService(uuid: UUID): Boolean {
-        val s = uuid.toString().lowercase()
+        val s = uuid.toString().lowercase(Locale.US)
         return s.endsWith("-0000-1000-8000-00805f9b34fb") &&
             (s.startsWith("00001800") || s.startsWith("00001801") || s.startsWith("0000180a"))
     }
@@ -711,12 +759,13 @@ object SuzukiBlePoller {
         currentFrame = null
         rejectedCount = 0
 
-        enqueueFrame(buildHelloFrame("Abhinav", firstPair))
-        enqueueFrame(buildHelloFrame("Abhinav", false))
+        val rider = TouringSettings.riderName
+        enqueueFrame(buildHelloFrame(rider, firstPair))
+        enqueueFrame(buildHelloFrame(rider, false))
         enqueueFrame(buildStatusFrame())
 
         mainHandler.removeCallbacks(statusTickerRunnable)
-        mainHandler.postDelayed(statusTickerRunnable, 2000L)
+        mainHandler.postDelayed(statusTickerRunnable, 2500L)
     }
 
     private fun enqueueFrame(frame: ByteArray) {
@@ -803,6 +852,7 @@ object SuzukiBlePoller {
         val speedKmh = parseAsciiDigits(frame, 2, 3) ?: return
         val odoKm = parseAsciiDigits(frame, 5, 6) ?: return
         val tripATenths = parseAsciiDigits(frame, 11, 6) ?: 0
+        val tripBTenths = parseAsciiDigits(frame, 17, 6) ?: 0
 
         val fuelRaw = frame[24].toInt() and 0xFF
         val fuelBars = when {
@@ -827,6 +877,7 @@ object SuzukiBlePoller {
         liveSpeedKmh = speedKmh
         liveOdoKm = odoKm
         liveTripAKm = tripATenths / 10.0
+        liveTripBKm = tripBTenths / 10.0
         liveFuelBars = fuelBars
         liveEngineTempC = engineTempC
         hasLiveData = true

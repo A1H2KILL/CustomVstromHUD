@@ -10,27 +10,16 @@ import java.util.Locale
 
 object ThermalAlertManager {
 
-    private const val PREFS_NAME = "vstrom_touring_prefs"
-    private const val KEY_AUDIO_ALERTS = "audio_alerts_enabled"
-
-    private const val WARN_TEMP_C = 115
-    private const val HOT_TEMP_C = 120
-
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady: Boolean = false
     private var lastWarmAlertMs: Long = 0L
     private var lastHotAlertMs: Long = 0L
     private var lowFuelSpoken: Boolean = false
-
-    fun isEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_AUDIO_ALERTS, true)
-
-    fun setEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_AUDIO_ALERTS, enabled).apply()
-    }
+    private var seenColdEngine: Boolean = false
+    private var warmUpSpoken: Boolean = false
 
     fun init(context: Context) {
+        TouringSettings.load(context)
         if (tts != null) return
         try {
             tts = TextToSpeech(context.applicationContext) { status ->
@@ -51,21 +40,30 @@ object ThermalAlertManager {
     }
 
     fun checkTelemetry(context: Context?, tempC: Int, fuelBars: Int) {
-        if (context == null || !isEnabled(context)) return
+        if (context == null || !TouringSettings.audioAlertsEnabled) return
         val now = System.currentTimeMillis()
 
-        if (tempC >= HOT_TEMP_C && (now - lastHotAlertMs) > 90_000L) {
+        if (tempC in 1..60) {
+            seenColdEngine = true
+            if (tempC < 50) warmUpSpoken = false
+        } else if (TouringSettings.warmUpAlertEnabled && seenColdEngine && !warmUpSpoken && tempC >= 70) {
+            warmUpSpoken = true
+            speak(context, "Engine warmed up, ready to ride")
+        }
+
+        if (tempC >= TouringSettings.hotTempC && (now - lastHotAlertMs) > 90_000L) {
             lastHotAlertMs = now
             lastWarmAlertMs = now
-            speak(context, "Warning! High engine temperature, " + tempC + " degrees")
-        } else if (tempC >= WARN_TEMP_C && (now - lastWarmAlertMs) > 180_000L) {
+            speak(context, "Warning! High oil temperature, " + tempC + " degrees")
+        } else if (tempC >= TouringSettings.warmTempC && (now - lastWarmAlertMs) > 180_000L) {
             lastWarmAlertMs = now
             speak(context, "Engine warm, " + tempC + " degrees")
         }
 
         if (fuelBars in 0..1 && !lowFuelSpoken) {
             lowFuelSpoken = true
-            speak(context, "Low fuel, " + fuelBars + " bar remaining")
+            val dte = MaintenanceAndTripManager.estimateRangeKm(fuelBars)
+            speak(context, "Low fuel, " + fuelBars + " bar, about " + dte + " kilometers range")
         } else if (fuelBars >= 2) {
             lowFuelSpoken = false
         }

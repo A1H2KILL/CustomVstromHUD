@@ -35,13 +35,19 @@ object MaintenanceAndTripManager {
     private const val KEY_CHAIN_ODO = "svc_chain_odo"
     private const val KEY_OIL_ODO = "svc_oil_odo"
     private const val KEY_FILTER_ODO = "svc_filter_odo"
+    private const val KEY_VALVE_ODO = "svc_valve_odo"
+    private const val KEY_LAST_REFUEL_ODO = "last_refuel_odo"
+    private const val KEY_LAST_TANK_DIST = "last_tank_dist"
     private const val KEY_RIDE_HISTORY = "ride_history_list"
+    private const val KEY_BEST_0_60 = "best_0_60_sec"
+    private const val KEY_BEST_0_100 = "best_0_100_sec"
 
     const val INTERVAL_CHAIN_KM = 500
     const val INTERVAL_OIL_KM = 3500
     const val INTERVAL_FILTER_KM = 6000
-    private const val KM_PER_BAR = 65 // V-Strom SX 250 (~12L tank, ~35-38 km/L)
+    const val INTERVAL_VALVE_KM = 12000
 
+    // Live session telemetry
     @Volatile var sessionActive: Boolean = false
     @Volatile var sessionDistanceKm: Double = 0.0
     @Volatile var sessionMovingMs: Long = 0L
@@ -50,6 +56,18 @@ object MaintenanceAndTripManager {
     @Volatile var sessionPeakRightLean: Float = 0f
     @Volatile var sessionPeakTempC: Int = 0
     @Volatile var lastKnownOdoKm: Int = 0
+
+    // 0-60 & 0-100 km/h launch timer
+    @Volatile var launchState: String = "IDLE" // IDLE, ARMED, RUNNING, DONE
+    @Volatile var last0to60Sec: Float = 0f
+    @Volatile var last0to100Sec: Float = 0f
+    @Volatile var best0to60Sec: Float = 0f
+    @Volatile var best0to100Sec: Float = 0f
+    @Volatile var lastLaunchFinishMs: Long = 0L
+
+    private var stoppedSinceMs: Long = 0L
+    private var launchStartMs: Long = 0L
+    private var hit60InRun: Boolean = false
 
     private var lastTickMs: Long = 0L
     private var lastMotionMs: Long = 0L
@@ -62,11 +80,25 @@ object MaintenanceAndTripManager {
     private val trackPoints = ArrayList<TrackPoint>(2048)
 
     private fun prefs(context: Context): SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun loadBestTimes(context: Context) {
+        val p = prefs(context)
+        best0to60Sec = p.getFloat(KEY_BEST_0_60, 0f)
+        best0to100Sec = p.getFloat(KEY_BEST_0_100, 0f)
+    }
 
     fun estimateRangeKm(fuelBars: Int): Int {
         if (fuelBars < 0) return -1
-        return (fuelBars.coerceIn(0, 6) * KM_PER_BAR)
+        // 12L tank (~11L usable across 6 bars + ~1L reserve)
+        val usableLiters = (fuelBars.coerceIn(0, 6) / 6.0) * 11.0
+        return (usableLiters * TouringSettings.mileageKmPerL).roundToInt()
+    }
+
+    fun getAvgSpeedKmh(): Int {
+        if (sessionMovingMs < 5000L || sessionDistanceKm < 0.05) return 0
+        val hours = sessionMovingMs / 3_600_000.0
+        return (sessionDistanceKm / hours).roundToInt().coerceIn(0, 220)
     }
 
     fun ensureBaselines(context: Context, currentOdoKm: Int) {
@@ -78,6 +110,7 @@ object MaintenanceAndTripManager {
         if (p.getInt(KEY_CHAIN_ODO, -1) < 0) { ed.putInt(KEY_CHAIN_ODO, currentOdoKm); dirty = true }
         if (p.getInt(KEY_OIL_ODO, -1) < 0) { ed.putInt(KEY_OIL_ODO, currentOdoKm); dirty = true }
         if (p.getInt(KEY_FILTER_ODO, -1) < 0) { ed.putInt(KEY_FILTER_ODO, currentOdoKm); dirty = true }
+        if (p.getInt(KEY_VALVE_ODO, -1) < 0) { ed.putInt(KEY_VALVE_ODO, currentOdoKm); dirty = true }
         if (dirty) ed.apply()
     }
 
@@ -94,8 +127,9 @@ object MaintenanceAndTripManager {
 
         return listOf(
             item(KEY_CHAIN_ODO, "Chain Lube", INTERVAL_CHAIN_KM),
-            item(KEY_OIL_ODO, "Engine Oil", INTERVAL_OIL_KM),
-            item(KEY_FILTER_ODO, "Air Filter / Check", INTERVAL_FILTER_KM)
+            item(KEY_OIL_ODO, "Engine Oil (10W-40)", INTERVAL_OIL_KM),
+            item(KEY_FILTER_ODO, "Air Filter / Clean", INTERVAL_FILTER_KM),
+            item(KEY_VALVE_ODO, "Valves & Spark Plug", INTERVAL_VALVE_KM)
         )
     }
 
@@ -104,8 +138,8 @@ object MaintenanceAndTripManager {
         val items = getMaintenanceStatus(context, currentOdoKm)
         val urgent = items.minByOrNull { it.remainingKm } ?: return null
         return when {
-            urgent.remainingKm <= 0 -> urgent.label.uppercase() + " OVERDUE (" + abs(urgent.remainingKm) + " KM)"
-            urgent.remainingKm <= 100 -> urgent.label.uppercase() + " IN " + urgent.remainingKm + " KM"
+            urgent.remainingKm <= 0 -> urgent.label.uppercase(Locale.US) + " OVERDUE (" + abs(urgent.remainingKm) + " KM)"
+            urgent.remainingKm <= 100 -> urgent.label.uppercase(Locale.US) + " IN " + urgent.remainingKm + " KM"
             else -> null
         }
     }
@@ -114,6 +148,77 @@ object MaintenanceAndTripManager {
         val odo = if (currentOdoKm > 0) currentOdoKm else lastKnownOdoKm
         if (odo <= 0) return
         prefs(context).edit().putInt(key, odo).apply()
+    }
+
+    fun logRefuel(context: Context, currentOdoKm: Int): String {
+        val odo = if (currentOdoKm > 0) currentOdoKm else lastKnownOdoKm
+        if (odo <= 0) return "Connect to bike first so ODO is available"
+        val p = prefs(context)
+        val prev = p.getInt(KEY_LAST_REFUEL_ODO, -1)
+        val dist = if (prev in 1 until odo) odo - prev else 0
+        p.edit()
+            .putInt(KEY_LAST_REFUEL_ODO, odo)
+            .putInt(KEY_LAST_TANK_DIST, dist)
+            .apply()
+        return if (dist > 0) {
+            "Refuel logged at " + odo + " km (" + dist + " km on previous tank)"
+        } else {
+            "First refuel baseline logged at " + odo + " km"
+        }
+    }
+
+    fun getLastRefuelSummary(context: Context): String {
+        val p = prefs(context)
+        val lastOdo = p.getInt(KEY_LAST_REFUEL_ODO, -1)
+        val lastDist = p.getInt(KEY_LAST_TANK_DIST, 0)
+        return when {
+            lastOdo <= 0 -> "No refuel logged yet"
+            lastDist > 0 -> "Last fill: " + lastOdo + " km  (Prev tank: " + lastDist + " km)"
+            else -> "Last fill: " + lastOdo + " km"
+        }
+    }
+
+    fun onSpeedSample(context: Context?, speedKmh: Float) {
+        val now = System.currentTimeMillis()
+        if (speedKmh < 1.5f) {
+            if (stoppedSinceMs == 0L) stoppedSinceMs = now
+            if ((now - stoppedSinceMs) >= 1200L && launchState != "ARMED") {
+                launchState = "ARMED"
+                hit60InRun = false
+            }
+            return
+        }
+
+        stoppedSinceMs = 0L
+        if (launchState == "ARMED" && speedKmh >= 3.5f) {
+            launchState = "RUNNING"
+            launchStartMs = now
+            hit60InRun = false
+        } else if (launchState == "RUNNING") {
+            val elapsed = (now - launchStartMs) / 1000f
+            if (elapsed > 25f) {
+                launchState = "IDLE"
+                return
+            }
+            if (!hit60InRun && speedKmh >= 60f) {
+                hit60InRun = true
+                last0to60Sec = elapsed
+                lastLaunchFinishMs = now
+                if (best0to60Sec <= 0f || elapsed < best0to60Sec) {
+                    best0to60Sec = elapsed
+                    context?.let { prefs(it).edit().putFloat(KEY_BEST_0_60, best0to60Sec).apply() }
+                }
+            }
+            if (speedKmh >= 100f) {
+                last0to100Sec = elapsed
+                lastLaunchFinishMs = now
+                launchState = "DONE"
+                if (best0to100Sec <= 0f || elapsed < best0to100Sec) {
+                    best0to100Sec = elapsed
+                    context?.let { prefs(it).edit().putFloat(KEY_BEST_0_100, best0to100Sec).apply() }
+                }
+            }
+        }
     }
 
     fun onClusterData(context: Context?, odoKm: Int, tripAKm: Double, speedKmh: Int, tempC: Int) {
@@ -145,9 +250,8 @@ object MaintenanceAndTripManager {
             lastTickMs = now
         }
 
-        // Fallback distance accumulation from cluster Trip A when GPS is OFF or indoors
         if (tripAKm >= 0.0) {
-            if (sessionActive && lastTripAKm >= 0.0 && !SuzukiBlePoller.gpsEnabled) {
+            if (sessionActive && lastTripAKm >= 0.0 && !TouringSettings.gpsEnabled) {
                 val delta = tripAKm - lastTripAKm
                 if (delta > 0.0 && delta < 5.0) {
                     sessionDistanceKm += delta
@@ -156,7 +260,6 @@ object MaintenanceAndTripManager {
             lastTripAKm = tripAKm
         }
 
-        // Auto-save ride if parked for > 3 minutes after covering at least 0.3 km
         if (context != null && sessionActive && lastMotionMs > 0L && (now - lastMotionMs) > 180_000L) {
             if (sessionDistanceKm >= 0.3) {
                 saveSummaryToHistory(context)
@@ -207,9 +310,10 @@ object MaintenanceAndTripManager {
         val tempStr = if (sessionPeakTempC > 0) sessionPeakTempC.toString() + "°C" else "--"
         return String.format(
             Locale.US,
-            "%.1f km  •  %d min  •  Max %d km/h\nPeak Lean L%d°/R%d°  •  Peak Oil %s",
+            "%.1f km  •  %d min  •  Avg %d / Max %d km/h\nPeak Lean L%d° / R%d°  •  Peak Oil %s",
             sessionDistanceKm,
             mins,
+            getAvgSpeedKmh(),
             sessionMaxSpeedKmh,
             sessionPeakLeftLean.roundToInt(),
             sessionPeakRightLean.roundToInt(),
@@ -233,12 +337,20 @@ object MaintenanceAndTripManager {
         synchronized(trackPoints) { trackPoints.clear() }
     }
 
+    fun clearBestTimes(context: Context) {
+        last0to60Sec = 0f
+        last0to100Sec = 0f
+        best0to60Sec = 0f
+        best0to100Sec = 0f
+        prefs(context).edit().remove(KEY_BEST_0_60).remove(KEY_BEST_0_100).apply()
+    }
+
     private fun saveSummaryToHistory(context: Context) {
         val stamp = SimpleDateFormat("dd MMM HH:mm", Locale.US).format(Date())
         val mins = (sessionMovingMs / 60_000L).toInt()
         val entry = String.format(
             Locale.US,
-            "%s — %.1f km (%dm) | Max %d km/h | L%d°/R%d° | Oil %d°C",
+            "%s — %.1f km (%dm) | Max %d | L%d°/R%d° | Oil %d°C",
             stamp, sessionDistanceKm, mins, sessionMaxSpeedKmh,
             sessionPeakLeftLean.roundToInt(), sessionPeakRightLean.roundToInt(), sessionPeakTempC
         )
@@ -246,7 +358,7 @@ object MaintenanceAndTripManager {
         val existing = p.getString(KEY_RIDE_HISTORY, "") ?: ""
         val list = existing.split("\n").filter { it.isNotBlank() }.toMutableList()
         list.add(0, entry)
-        while (list.size > 10) list.removeAt(list.size - 1)
+        while (list.size > 12) list.removeAt(list.size - 1)
         p.edit().putString(KEY_RIDE_HISTORY, list.joinToString("\n")).apply()
     }
 
