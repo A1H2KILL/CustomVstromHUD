@@ -98,6 +98,7 @@ object SuzukiBlePoller {
     private var appContext: Context? = null
     private var packetsVerified = false
     private var discoveryStarted = false
+    private var handshakeStarted = false
     private var invertedChecksum = false
 
     fun refreshGpsConfig(context: Context) {
@@ -396,6 +397,23 @@ object SuzukiBlePoller {
         }
     }
 
+    private val handshakeFallbackRunnable = Runnable {
+        val gatt = bluetoothGatt ?: return@Runnable
+        if (!handshakeStarted && writeChar != null) {
+            startZukiHandshake(gatt)
+        }
+    }
+
+    // Watchdog: if LINKING stalls > 6.5s without completing handshake, reset GATT & retry
+    private val connectWatchdogRunnable = Runnable {
+        if (_state.value is ClusterBleState.Connecting && !packetsVerified) {
+            Log.w(TAG, "BLE Linking stalled > 6.5s, resetting GATT & rescanning...")
+            cleanupAfterDisconnect()
+            _state.value = ClusterBleState.Idle
+            appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 800L) }
+        }
+    }
+
     private val writeTimeoutRunnable = Runnable {
         if (writeInFlight) {
             writeInFlight = false
@@ -513,7 +531,6 @@ object SuzukiBlePoller {
 
             stopScan(appCtx)
 
-            // Low-latency foreground scan stops immediately once SBM010025770 is found
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .setReportDelay(0L)
@@ -599,9 +616,13 @@ object SuzukiBlePoller {
         lastBleSpeedMs = 0L
         bleSlopeKmhPerSec = 0f
         discoveryStarted = false
+        handshakeStarted = false
         invertedChecksum = displayName.length >= 2 && displayName[1].uppercaseChar() == 'A'
 
         _state.value = ClusterBleState.Connecting(displayName)
+        mainHandler.removeCallbacks(connectWatchdogRunnable)
+        mainHandler.postDelayed(connectWatchdogRunnable, 6500L)
+
         try {
             bluetoothGatt = if (Build.VERSION.SDK_INT >= 23) {
                 device.connectGatt(appCtx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
@@ -624,8 +645,8 @@ object SuzukiBlePoller {
             val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
             if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
                 cleanupAfterDisconnect()
-                _state.value = ClusterBleState.Error("BLE DROP " + status)
-                appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1500L) }
+                _state.value = ClusterBleState.Idle
+                appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1200L) }
                 return
             }
 
@@ -638,12 +659,12 @@ object SuzukiBlePoller {
                     discoveryStarted = true
                     try { gatt.discoverServices() } catch (_: Exception) {}
                 } else {
-                    mainHandler.postDelayed(discoveryFallbackRunnable, 1200L)
+                    mainHandler.postDelayed(discoveryFallbackRunnable, 900L)
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 cleanupAfterDisconnect()
                 _state.value = ClusterBleState.Idle
-                appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1500L) }
+                appContext?.let { mainHandler.postDelayed({ startScan(it, true) }, 1200L) }
             }
         }
 
@@ -677,13 +698,27 @@ object SuzukiBlePoller {
             val cccd = nChar.getDescriptor(CCCD_UUID)
             if (cccd != null) {
                 val props = nChar.properties
-                cccd.value = if ((props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+                val value = if ((props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
                     BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                 } else {
                     BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
                 }
-                val ok = try { gatt.writeDescriptor(cccd) } catch (_: Exception) { false }
-                if (!ok) startZukiHandshake(gatt)
+                val ok = if (Build.VERSION.SDK_INT >= 33) {
+                    try { gatt.writeDescriptor(cccd, value) == BluetoothGatt.GATT_SUCCESS } catch (_: Exception) { false }
+                } else {
+                    try {
+                        cccd.value = value
+                        gatt.writeDescriptor(cccd)
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                if (!ok) {
+                    startZukiHandshake(gatt)
+                } else {
+                    mainHandler.removeCallbacks(handshakeFallbackRunnable)
+                    mainHandler.postDelayed(handshakeFallbackRunnable, 700L)
+                }
             } else {
                 startZukiHandshake(gatt)
             }
@@ -691,6 +726,7 @@ object SuzukiBlePoller {
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (descriptor.uuid == CCCD_UUID) {
+                mainHandler.removeCallbacks(handshakeFallbackRunnable)
                 startZukiHandshake(gatt)
             }
         }
@@ -704,6 +740,7 @@ object SuzukiBlePoller {
             writeInFlight = false
             currentFrame = null
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                mainHandler.removeCallbacks(connectWatchdogRunnable)
                 if (!packetsVerified) {
                     val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
                     _state.value = ClusterBleState.Connected(name)
@@ -733,6 +770,8 @@ object SuzukiBlePoller {
     }
 
     private fun startZukiHandshake(gatt: BluetoothGatt) {
+        if (handshakeStarted) return
+        handshakeStarted = true
         val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
         _state.value = ClusterBleState.Connecting("HELLO " + name)
 
@@ -809,6 +848,7 @@ object SuzukiBlePoller {
     }
 
     private fun handleIncomingPacket(gatt: BluetoothGatt, packet: ByteArray) {
+        mainHandler.removeCallbacks(connectWatchdogRunnable)
         rxPacketCount++
         val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
         packetsVerified = true
@@ -908,6 +948,8 @@ object SuzukiBlePoller {
     private fun cleanupAfterDisconnect() {
         mainHandler.removeCallbacks(statusTickerRunnable)
         mainHandler.removeCallbacks(discoveryFallbackRunnable)
+        mainHandler.removeCallbacks(handshakeFallbackRunnable)
+        mainHandler.removeCallbacks(connectWatchdogRunnable)
         mainHandler.removeCallbacks(writeTimeoutRunnable)
         mainHandler.removeCallbacks(retryWriteRunnable)
         writeQueue.clear()
@@ -920,6 +962,7 @@ object SuzukiBlePoller {
         lastBleSpeedMs = 0L
         bleSlopeKmhPerSec = 0f
         discoveryStarted = false
+        handshakeStarted = false
         closeGatt()
     }
 

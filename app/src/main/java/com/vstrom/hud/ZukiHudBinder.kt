@@ -75,7 +75,7 @@ object ZukiHudBinder {
         } else {
             SuzukiBlePoller.init(activity)
             SuzukiBlePoller.startScan(activity, autoConnectIfSaved = true)
-            Obd2Manager.autoConnectIfEnabled(activity)
+            uiHandler.postDelayed({ Obd2Manager.autoConnectIfEnabled(activity) }, 3500L)
         }
     }
 
@@ -230,7 +230,7 @@ object ZukiHudBinder {
                         cockpitView.setRenderPaused(false)
                     }
                     SuzukiBlePoller.exitUsbSleepMode(activity)
-                    Obd2Manager.autoConnectIfEnabled(activity)
+                    uiHandler.postDelayed({ Obd2Manager.autoConnectIfEnabled(activity) }, 3500L)
                 }
             }
 
