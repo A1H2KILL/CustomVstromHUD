@@ -248,7 +248,7 @@ class TouringMenuOverlay(
         return "Status: $stateLabel\n" +
             "RPM: ${Obd2Manager.liveRpm}   |   ECU Speed: ${Obd2Manager.liveSpeedKmh} km/h   |   TPS: ${Obd2Manager.liveTpsPct}%\n" +
             "Load: ${Obd2Manager.liveLoadPct}%   |   Volts: $vStr   |   ECU Temp: $tempStr   |   IAT: $iatStr\n" +
-            "Timing Adv: $ignStr   |   STFT: $stftStr   |   LTFT: $ltftStr"
+            "Timing: $ignStr | STFT: $stftStr | Last Drop: " + Obd2Manager.lastDropReason + "\nTrace: " + Obd2Manager.getTraceText()
     }
 
     private fun buildObd2Tab() {
@@ -270,6 +270,7 @@ class TouringMenuOverlay(
             row.addView(makeActionChip("DISCONNECT", 0xFFF59E0B.toInt()) {
                 Obd2Manager.disconnect()
             })
+            row.addView(makeToggleChip("EXTRA PIDs", Obd2Manager.pollExtraPids) { Obd2Manager.pollExtraPids = !Obd2Manager.pollExtraPids; renderActiveTab() })
             row.addView(makeToggleChip("AUTO-CONNECT", TouringSettings.obdAutoConnect) {
                 TouringSettings.setObdAutoConnect(activity, !TouringSettings.obdAutoConnect)
                 renderActiveTab()
@@ -583,7 +584,7 @@ class TouringMenuOverlay(
 
         val diag = "BLE Packets RX: #" + SuzukiBlePoller.rxPacketCount +
             "  |  OBD2: " + (if (Obd2Manager.isLive) String.format(Locale.US, "%.1f Hz", Obd2Manager.pollHz) else "OFFLINE") + "\n" +
-            "BT Handlebar Remote: Vol+/Next = Cycle Theme  •  Vol-/Play = Speak Telemetry"
+            "BLE Trace: " + SuzukiBlePoller.getDebugLog()
         addSectionCard("DIAGNOSTICS & OTA UPDATES", diag) { card ->
             val row = makeButtonRow()
             row.addView(makeActionChip("CHECK OTA UPDATE", 0xFF38BDF8.toInt()) {

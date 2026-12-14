@@ -18,6 +18,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -38,6 +39,7 @@ object Obd2Manager {
     val state: StateFlow<Obd2State> = _state.asStateFlow()
 
     @Volatile var isLive: Boolean = false
+    @Volatile var pollExtraPids: Boolean = false
     @Volatile var liveRpm: Int = 0
     @Volatile var liveSpeedKmh: Int = 0
     @Volatile var liveTpsPct: Int = 0
@@ -50,10 +52,12 @@ object Obd2Manager {
     @Volatile var liveLtftPct: Float = Float.NaN
     @Volatile var pollHz: Float = 0f
     @Volatile var lastFrameMs: Long = 0L
+    @Volatile var lastDropReason: String = "None"
 
     @Volatile var dtcScanStatus: String = "Tap SCAN FAULT CODES to check ECU."
     @Volatile var lastDtcs: List<String> = emptyList()
 
+    private val traceQueue = ConcurrentLinkedQueue<String>()
     private val running = AtomicBoolean(false)
     private val pendingReadDtcs = AtomicBoolean(false)
     private val pendingClearDtcs = AtomicBoolean(false)
@@ -93,6 +97,14 @@ object Obd2Manager {
         "P0562" to "System Voltage Low",
         "P0563" to "System Voltage High"
     )
+
+    private fun logTrace(msg: String) {
+        traceQueue.offer(msg)
+        while (traceQueue.size > 6) traceQueue.poll()
+    }
+
+    fun getTraceText(): String =
+        if (traceQueue.isEmpty()) "No OBD2 traffic yet" else traceQueue.joinToString(" | ")
 
     fun hasBtConnectPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT >= 31) {
@@ -181,7 +193,7 @@ object Obd2Manager {
         _state.value = Obd2State.Connecting(targetName)
 
         val t = Thread {
-            runSessionForever(appCtx, adapter, targetMac, targetName)
+            runSessionControlled(appCtx, adapter, targetMac, targetName)
         }
         t.name = "VStromObd2Poller"
         t.isDaemon = true
@@ -221,90 +233,79 @@ object Obd2Manager {
     }
 
     private fun openBluetoothSocket(device: BluetoothDevice): BluetoothSocket {
-        // 1. Standard insecure SPP
-        try {
+        // Single clean SPP socket (avoids 3x rapid page scans that starve BLE)
+        return try {
             val s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
             s.connect()
-            return s
-        } catch (_: Exception) {}
-
-        // 2. Secure SPP
-        try {
+            s
+        } catch (_: Exception) {
             val s2 = device.createRfcommSocketToServiceRecord(SPP_UUID)
             s2.connect()
-            return s2
-        } catch (_: Exception) {}
-
-        // 3. Direct RFCOMM Channel 1 reflection (fixes Xiaomi/Redmi SPP drops)
-        val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-        val s3 = m.invoke(device, 1) as BluetoothSocket
-        s3.connect()
-        return s3
+            s2
+        }
     }
 
-    private fun runSessionForever(context: Context, adapter: BluetoothAdapter, mac: String, displayName: String) {
-        var failCount = 0
-        while (running.get()) {
+    private fun runSessionControlled(context: Context, adapter: BluetoothAdapter, mac: String, displayName: String) {
+        var attempts = 0
+        while (running.get() && attempts < 3) {
+            // Yield Bluetooth antenna if Cluster BLE is currently mid-handshake
+            var waited = 0
+            while (running.get() && SuzukiBlePoller.isBusyLinking && waited < 10) {
+                try { Thread.sleep(500L) } catch (_: Exception) { return }
+                waited++
+            }
+            if (!running.get()) break
+
+            attempts++
             val hadData = runSingleSession(context, adapter, mac, displayName)
             if (!running.get()) break
-            if (hadData) {
-                failCount = 0
-            } else {
-                failCount++
-            }
-            if (failCount >= 8) {
-                running.set(false)
-                _state.value = Obd2State.Error("OBD OFFLINE")
-                return
-            }
+            if (hadData) attempts = 1
+
             _state.value = Obd2State.Connecting(displayName)
-            try {
-                Thread.sleep(if (hadData) 1500L else 2500L)
-            } catch (_: Exception) {
-                break
-            }
+            // Generous 5s cooldown between retries so BLE never gets starved on single-radio phones
+            try { Thread.sleep(5000L) } catch (_: Exception) { break }
+        }
+        if (running.get()) {
+            running.set(false)
+            _state.value = Obd2State.Idle
         }
     }
 
     private fun runSingleSession(context: Context, adapter: BluetoothAdapter, mac: String, displayName: String): Boolean {
         var connectedSocket: BluetoothSocket? = null
         var receivedAnyData = false
+        var lastCmd = "CONNECT"
         try {
             val device: BluetoothDevice = adapter.getRemoteDevice(mac)
-            try { adapter.cancelDiscovery() } catch (_: Exception) {}
-
+            logTrace("SPP connect...")
             val sock = openBluetoothSocket(device)
             connectedSocket = sock
             activeSocket = sock
+            logTrace("SPP open")
 
             val input: InputStream = sock.inputStream
             val output: OutputStream = sock.outputStream
 
-            // Clean ELM327 v2.1 clone initialization — always wait for '>' prompt
-            sendCmdWaitPrompt(output, input, "ATZ", 1800L)
-            Thread.sleep(150L)
-            sendCmdWaitPrompt(output, input, "ATE0", 800L)
-            sendCmdWaitPrompt(output, input, "ATL0", 800L)
-            sendCmdWaitPrompt(output, input, "ATS0", 800L)
-            sendCmdWaitPrompt(output, input, "ATH0", 800L)
-            sendCmdWaitPrompt(output, input, "ATSP6", 800L)
+            lastCmd = "ATZ"
+            val atz = sendCmdWaitPrompt(output, input, "ATZ", 2200L)
+            logTrace("ATZ:" + atz.replace("\r", "").replace("\n", "").take(14))
+            Thread.sleep(200L)
 
-            var probe = sendCmdWaitPrompt(output, input, "0100", 2500L)
+            lastCmd = "ATE0"
+            sendCmdWaitPrompt(output, input, "ATE0", 1000L)
+            sendCmdWaitPrompt(output, input, "ATL0", 1000L)
+            sendCmdWaitPrompt(output, input, "ATS0", 1000L)
+            sendCmdWaitPrompt(output, input, "ATH0", 1000L)
+            lastCmd = "ATSP6"
+            sendCmdWaitPrompt(output, input, "ATSP6", 1200L)
+
+            lastCmd = "0100"
+            var probe = sendCmdWaitPrompt(output, input, "0100", 2800L)
             if (!probe.contains("4100", ignoreCase = true)) {
-                sendCmdWaitPrompt(output, input, "ATSP0", 800L)
+                sendCmdWaitPrompt(output, input, "ATSP0", 1200L)
                 probe = sendCmdWaitPrompt(output, input, "0100", 3000L)
             }
-
-            // Decode 32-bit supported PID mask from 0100 so we NEVER poll unsupported PIDs
-            val mask01to20 = parsePidMask(probe, "00")
-            fun supports01(pidNum: Int): Boolean {
-                if (mask01to20 == 0L) {
-                    // Fallback safe core PIDs on V-Strom SX 250
-                    return pidNum in intArrayOf(0x04, 0x05, 0x0C, 0x0D, 0x0E, 0x0F, 0x11)
-                }
-                val bitIndex = 32 - pidNum
-                return ((mask01to20 ushr bitIndex) and 1L) == 1L
-            }
+            logTrace("0100:" + probe.replace("\r", "").replace("\n", "").take(14))
 
             _state.value = Obd2State.Connected(displayName)
             var cycle = 0
@@ -314,7 +315,8 @@ object Obd2Manager {
 
             while (running.get()) {
                 if (pendingReadDtcs.compareAndSet(true, false)) {
-                    val rawDtc = sendCmdWaitPrompt(output, input, "03", 2200L)
+                    lastCmd = "03"
+                    val rawDtc = sendCmdWaitPrompt(output, input, "03", 2500L)
                     val codes = parseDtcResponse(rawDtc)
                     lastDtcs = codes
                     dtcScanStatus = if (codes.isEmpty()) {
@@ -328,7 +330,8 @@ object Obd2Manager {
                 }
 
                 if (pendingClearDtcs.compareAndSet(true, false)) {
-                    sendCmdWaitPrompt(output, input, "04", 2000L)
+                    lastCmd = "04"
+                    sendCmdWaitPrompt(output, input, "04", 2200L)
                     lastDtcs = emptyList()
                     dtcScanStatus = "DTC Clear (Mode 04) sent. Re-scan to confirm."
                 }
@@ -336,7 +339,8 @@ object Obd2Manager {
                 var gotFrame = false
 
                 // 1. Crank RPM (010C)
-                val rpmResp = sendCmdWaitPrompt(output, input, "010C", 1000L)
+                lastCmd = "010C"
+                val rpmResp = sendCmdWaitPrompt(output, input, "010C", 1800L)
                 parsePidBytes(rpmResp, "0C", 2)?.let { b ->
                     liveRpm = (((b[0] shl 8) or b[1]) / 4).coerceIn(0, 12500)
                     isLive = true
@@ -344,10 +348,11 @@ object Obd2Manager {
                     gotFrame = true
                     lastFrameMs = System.currentTimeMillis()
                 }
-                Thread.sleep(30L)
+                Thread.sleep(35L)
 
                 // 2. ECU Speed (010D)
-                val spdResp = sendCmdWaitPrompt(output, input, "010D", 1000L)
+                lastCmd = "010D"
+                val spdResp = sendCmdWaitPrompt(output, input, "010D", 1800L)
                 parsePidBytes(spdResp, "0D", 1)?.let { b ->
                     liveSpeedKmh = b[0].coerceIn(0, 220)
                     isLive = true
@@ -355,31 +360,29 @@ object Obd2Manager {
                     gotFrame = true
                     lastFrameMs = System.currentTimeMillis()
                 }
-                Thread.sleep(30L)
+                Thread.sleep(35L)
 
-                // 3. One rotating auxiliary PID per cycle (only supported PIDs + local ATRV)
-                when (cycle % 6) {
-                    0, 3 -> {
-                        if (supports01(0x11)) {
-                            val tpsResp = sendCmdWaitPrompt(output, input, "0111", 1000L)
-                            parsePidBytes(tpsResp, "11", 1)?.let { b ->
-                                liveTpsPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
-                                gotFrame = true
-                            }
+                // 3. Safe core rotating PIDs only (TPS, Temp, ATRV) unless user enables Extra PIDs
+                when (cycle % 4) {
+                    0 -> {
+                        lastCmd = "0111"
+                        val tpsResp = sendCmdWaitPrompt(output, input, "0111", 1800L)
+                        parsePidBytes(tpsResp, "11", 1)?.let { b ->
+                            liveTpsPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
+                            gotFrame = true
                         }
                     }
                     1 -> {
-                        if (supports01(0x05)) {
-                            val tempResp = sendCmdWaitPrompt(output, input, "0105", 1000L)
-                            parsePidBytes(tempResp, "05", 1)?.let { b ->
-                                liveTempC = (b[0] - 40).coerceIn(-20, 160)
-                                gotFrame = true
-                            }
+                        lastCmd = "0105"
+                        val tempResp = sendCmdWaitPrompt(output, input, "0105", 1800L)
+                        parsePidBytes(tempResp, "05", 1)?.let { b ->
+                            liveTempC = (b[0] - 40).coerceIn(-20, 160)
+                            gotFrame = true
                         }
                     }
                     2 -> {
-                        // ATRV reads ELM327 internal ADC directly with zero CAN traffic
-                        val atr = sendCmdWaitPrompt(output, input, "ATRV", 800L)
+                        lastCmd = "ATRV"
+                        val atr = sendCmdWaitPrompt(output, input, "ATRV", 1200L)
                         val v = voltRegex.find(atr)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
                         if (v in 8.0f..17.5f) {
                             liveVoltage = v
@@ -387,27 +390,33 @@ object Obd2Manager {
                             ThermalAlertManager.checkVoltage(context, v, liveRpm)
                         }
                     }
-                    4 -> {
-                        if (supports01(0x04)) {
-                            val loadResp = sendCmdWaitPrompt(output, input, "0104", 1000L)
-                            parsePidBytes(loadResp, "04", 1)?.let { b ->
-                                liveLoadPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
-                                gotFrame = true
-                            }
-                        }
-                    }
-                    5 -> {
-                        if (supports01(0x06)) {
-                            val stftResp = sendCmdWaitPrompt(output, input, "0106", 1000L)
-                            parsePidBytes(stftResp, "06", 1)?.let { b ->
-                                liveStftPct = ((b[0] - 128) * 100f / 128f)
-                                gotFrame = true
-                            }
-                        } else if (supports01(0x0E)) {
-                            val ignResp = sendCmdWaitPrompt(output, input, "010E", 1000L)
-                            parsePidBytes(ignResp, "0E", 1)?.let { b ->
-                                liveTimingDeg = (b[0] / 2f) - 64f
-                                gotFrame = true
+                    3 -> {
+                        if (pollExtraPids) {
+                            when ((cycle / 4) % 3) {
+                                0 -> {
+                                    lastCmd = "0104"
+                                    val loadResp = sendCmdWaitPrompt(output, input, "0104", 1800L)
+                                    parsePidBytes(loadResp, "04", 1)?.let { b ->
+                                        liveLoadPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
+                                        gotFrame = true
+                                    }
+                                }
+                                1 -> {
+                                    lastCmd = "0106"
+                                    val stftResp = sendCmdWaitPrompt(output, input, "0106", 1800L)
+                                    parsePidBytes(stftResp, "06", 1)?.let { b ->
+                                        liveStftPct = ((b[0] - 128) * 100f / 128f)
+                                        gotFrame = true
+                                    }
+                                }
+                                else -> {
+                                    lastCmd = "010E"
+                                    val ignResp = sendCmdWaitPrompt(output, input, "010E", 1800L)
+                                    parsePidBytes(ignResp, "0E", 1)?.let { b ->
+                                        liveTimingDeg = (b[0] / 2f) - 64f
+                                        gotFrame = true
+                                    }
+                                }
                             }
                         }
                     }
@@ -417,8 +426,8 @@ object Obd2Manager {
                     consecutiveEmpty = 0
                 } else {
                     consecutiveEmpty++
-                    if (consecutiveEmpty >= 15) {
-                        throw IOException("ELM327 unresponsive, resetting socket")
+                    if (consecutiveEmpty >= 10) {
+                        throw IOException("No valid CAN reply after 10 cycles")
                     }
                 }
 
@@ -433,14 +442,17 @@ object Obd2Manager {
                 }
 
                 val sleepMs = when (TouringSettings.powerProfile) {
-                    TouringSettings.POWER_ULTRA_ECO -> 140L
-                    TouringSettings.POWER_PERFORMANCE -> 55L
-                    else -> 85L
+                    TouringSettings.POWER_ULTRA_ECO -> 160L
+                    TouringSettings.POWER_PERFORMANCE -> 65L
+                    else -> 100L
                 }
                 Thread.sleep(sleepMs)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "OBD2 session cycle ended: " + e.message)
+            val reason = lastCmd + ": " + (e.message ?: e.javaClass.simpleName)
+            lastDropReason = reason
+            logTrace("ERR " + reason)
+            Log.w(TAG, "OBD2 drop -> " + reason)
         } finally {
             isLive = false
             pollHz = 0f
@@ -452,34 +464,33 @@ object Obd2Manager {
 
     private fun sendCmdWaitPrompt(output: OutputStream, input: InputStream, cmd: String, maxWaitMs: Long): String {
         while (input.available() > 0) {
-            if (input.read() == -1) throw IOException("Socket EOF")
+            if (input.read() == -1) throw IOException("EOF before TX")
         }
         output.write((cmd + "\r").toByteArray(Charsets.US_ASCII))
         output.flush()
 
         val sb = StringBuilder(64)
         val deadline = System.currentTimeMillis() + maxWaitMs
+        var sawPrompt = false
         while (System.currentTimeMillis() < deadline && running.get()) {
             val avail = input.available()
             if (avail > 0) {
                 val ch = input.read()
-                if (ch == -1) throw IOException("Socket closed by ELM327")
+                if (ch == -1) throw IOException("ELM327 closed SPP")
                 val c = ch.toChar()
-                if (c == '>') break
+                if (c == '>') {
+                    sawPrompt = true
+                    break
+                }
                 sb.append(c)
             } else {
-                Thread.sleep(6L)
+                Thread.sleep(8L)
             }
         }
+        if (!sawPrompt && sb.isEmpty()) {
+            logTrace(cmd + " timeout")
+        }
         return sb.toString()
-    }
-
-    private fun parsePidMask(raw: String, pidHex: String): Long {
-        val bytes = parsePidBytes(raw, pidHex, 4) ?: return 0L
-        return ((bytes[0].toLong() and 0xFF) shl 24) or
-            ((bytes[1].toLong() and 0xFF) shl 16) or
-            ((bytes[2].toLong() and 0xFF) shl 8) or
-            (bytes[3].toLong() and 0xFF)
     }
 
     private fun parsePidBytes(raw: String, pidHex: String, count: Int): IntArray? {

@@ -73,9 +73,14 @@ object ZukiHudBinder {
         if (missing.isNotEmpty()) {
             ActivityCompat.requestPermissions(activity, missing.toTypedArray(), 9001)
         } else {
+            // Connect BLE cluster FIRST without Classic BT interference; fallback-start OBD2 after 9s if BLE not found
             SuzukiBlePoller.init(activity)
             SuzukiBlePoller.startScan(activity, autoConnectIfSaved = true)
-            uiHandler.postDelayed({ Obd2Manager.autoConnectIfEnabled(activity) }, 3500L)
+            uiHandler.postDelayed({
+                if (!SuzukiBlePoller.isBusyLinking) {
+                    Obd2Manager.autoConnectIfEnabled(activity)
+                }
+            }, 9000L)
         }
     }
 
@@ -84,6 +89,7 @@ object ZukiHudBinder {
         val actHash = System.identityHashCode(activity)
         if (boundActivityHash == actHash) return
         boundActivityHash = actHash
+
         TouringSettings.load(activity)
         MaintenanceAndTripManager.loadBestTimes(activity)
 
@@ -115,7 +121,6 @@ object ZukiHudBinder {
             )
             cockpitView.requestFocus()
 
-            // Minimal 4-pill top HUD bar (BLE • OBD2 • THEME • MENU)
             val topBar = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -230,7 +235,6 @@ object ZukiHudBinder {
                         cockpitView.setRenderPaused(false)
                     }
                     SuzukiBlePoller.exitUsbSleepMode(activity)
-                    uiHandler.postDelayed({ Obd2Manager.autoConnectIfEnabled(activity) }, 3500L)
                 }
             }
 
@@ -295,7 +299,6 @@ object ZukiHudBinder {
                 }
                 override fun onActivityPaused(a: Activity) {
                     if (a === activity) {
-                        if (boundActivityHash == actHash) boundActivityHash = 0
                         cockpitView.setRenderPaused(true)
                         SuzukiBlePoller.pauseSensors()
                     }
@@ -335,7 +338,7 @@ object ZukiHudBinder {
                             zukiPill.setTextColor(0xFFF59E0B.toInt())
                         }
                         is ClusterBleState.Connecting -> {
-                            zukiPill.text = "LINKING..."
+                            zukiPill.text = "BLE:" + bleState.stage
                             zukiPill.setTextColor(0xFFF59E0B.toInt())
                         }
                         is ClusterBleState.Connected -> {
