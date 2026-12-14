@@ -30,7 +30,7 @@ object TouringSettings {
     @Volatile var mapsNavForwardEnabled: Boolean = true
 
     // OBD2 ELM327 settings
-    @Volatile var obdAutoConnect: Boolean = true
+    @Volatile var obdAutoConnect: Boolean = false
     @Volatile var obdMacAddress: String = ""
     @Volatile var obdDeviceName: String = ""
     @Volatile var voltageAlertsEnabled: Boolean = true
@@ -57,7 +57,7 @@ object TouringSettings {
         audioAlertsEnabled = p.getBoolean("audio_alerts", true)
         gpsEnabled = p.getBoolean("gps_enabled", true)
         mapsNavForwardEnabled = p.getBoolean("maps_nav_forward", true)
-        obdAutoConnect = p.getBoolean("obd_auto_connect", true)
+        obdAutoConnect = p.getBoolean("obd_auto_connect_v3", false)
         obdMacAddress = p.getString("obd_mac", "") ?: ""
         obdDeviceName = p.getString("obd_name", "") ?: ""
         voltageAlertsEnabled = p.getBoolean("voltage_alerts", true)
@@ -161,7 +161,7 @@ object TouringSettings {
 
     fun setObdAutoConnect(context: Context, enabled: Boolean) {
         obdAutoConnect = enabled
-        prefs(context).edit().putBoolean("obd_auto_connect", enabled).apply()
+        prefs(context).edit().putBoolean("obd_auto_connect_v3", enabled).apply()
     }
 
     fun setObdDevice(context: Context, mac: String, name: String) {
