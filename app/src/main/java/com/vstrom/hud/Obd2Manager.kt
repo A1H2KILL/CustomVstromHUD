@@ -100,7 +100,7 @@ object Obd2Manager {
 
     private fun logTrace(msg: String) {
         traceQueue.offer(msg)
-        while (traceQueue.size > 6) traceQueue.poll()
+        while (traceQueue.size > 7) traceQueue.poll()
     }
 
     fun getTraceText(): String =
@@ -189,6 +189,7 @@ object Obd2Manager {
         TouringSettings.setObdDevice(appCtx, targetMac, targetName)
 
         disconnect()
+        traceQueue.clear()
         running.set(true)
         _state.value = Obd2State.Connecting(targetName)
 
@@ -232,7 +233,6 @@ object Obd2Manager {
         pendingClearDtcs.set(true)
     }
 
-    // Secure RFCOMM first (matches PIN 1234 encrypted link; prevents v2.1 LMP auth drops)
     private fun openBluetoothSocket(device: BluetoothDevice): BluetoothSocket {
         var secSock: BluetoothSocket? = null
         try {
@@ -243,7 +243,7 @@ object Obd2Manager {
         } catch (_: Exception) {
             try { secSock?.close() } catch (_: Exception) {}
         }
-        Thread.sleep(350L)
+        Thread.sleep(300L)
         logTrace("SPP insecure...")
         val insecSock = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
         insecSock.connect()
@@ -263,20 +263,37 @@ object Obd2Manager {
             val input: InputStream = sock.inputStream
             val output: OutputStream = sock.outputStream
 
-            // Minimal clone-safe init: NO ATZ reboot, NO ATS0/ATH0 (keeps v2.1 firmware stable)
             Thread.sleep(250L)
             lastCmd = "ATE0"
             sendCmdWaitPrompt(output, input, "ATE0", 1200L)
-            Thread.sleep(150L)
+            Thread.sleep(120L)
+
             lastCmd = "ATL0"
             sendCmdWaitPrompt(output, input, "ATL0", 1000L)
-            Thread.sleep(150L)
-            lastCmd = "0100"
-            var probe = sendCmdWaitPrompt(output, input, "0100", 2800L)
+            Thread.sleep(120L)
+
+            // Read adapter voltage once before CAN loop so AT commands never interrupt CAN traffic
+            lastCmd = "ATRV"
+            val atrInit = sendCmdWaitPrompt(output, input, "ATRV", 1200L)
+            voltRegex.find(atrInit)?.groupValues?.get(1)?.toFloatOrNull()?.let { v ->
+                if (v in 8.0f..17.5f) {
+                    liveVoltage = v
+                    logTrace(String.format(Locale.US, "V=%.1f", v))
+                }
+            }
+            Thread.sleep(120L)
+
+            // Lock ISO 15765-4 CAN 11-bit 500kbps (Suzuki BS6 protocol 6)
+            lastCmd = "ATSP6"
+            sendCmdWaitPrompt(output, input, "ATSP6", 1200L)
+            Thread.sleep(120L)
+
+            lastCmd = "01001"
+            var probe = sendCmdWaitPrompt(output, input, "01001", 2500L)
             if (!probe.contains("41", ignoreCase = true)) {
                 lastCmd = "ATSP0"
                 sendCmdWaitPrompt(output, input, "ATSP0", 1200L)
-                Thread.sleep(150L)
+                Thread.sleep(120L)
                 lastCmd = "0100"
                 probe = sendCmdWaitPrompt(output, input, "0100", 3000L)
             }
@@ -310,55 +327,46 @@ object Obd2Manager {
                     dtcScanStatus = "DTC Clear (Mode 04) sent. Re-scan to confirm."
                 }
 
-                // 200ms clone-safe spacing so v2.1 UART buffer never overflows
-                lastCmd = "010C"
-                val rpmResp = sendCmdWaitPrompt(output, input, "010C", 1800L)
-                if (cycle == 0) logTrace("0C:" + rpmResp.replace("\r", "").replace("\n", "").replace(" ", "").take(12))
+                // Trailing '1' tells ELM327 to return immediately after 1 ECU frame instead of stalling P2 timeout
+                lastCmd = "010C1"
+                val rpmResp = sendCmdWaitPrompt(output, input, "010C1", 1500L)
+                if (cycle < 2) logTrace("0C:" + rpmResp.replace("\r", "").replace("\n", "").replace(" ", "").take(12))
                 parsePidBytes(rpmResp, "0C", 2)?.let { b ->
                     liveRpm = (((b[0] shl 8) or b[1]) / 4).coerceIn(0, 12500)
                     isLive = true
                     lastFrameMs = System.currentTimeMillis()
                 }
-                Thread.sleep(200L)
+                Thread.sleep(120L)
 
-                lastCmd = "010D"
-                val spdResp = sendCmdWaitPrompt(output, input, "010D", 1800L)
-                if (cycle == 0) logTrace("0D:" + spdResp.replace("\r", "").replace("\n", "").replace(" ", "").take(10))
+                lastCmd = "010D1"
+                val spdResp = sendCmdWaitPrompt(output, input, "010D1", 1500L)
+                if (cycle < 2) logTrace("0D:" + spdResp.replace("\r", "").replace("\n", "").replace(" ", "").take(10))
                 parsePidBytes(spdResp, "0D", 1)?.let { b ->
                     liveSpeedKmh = b[0].coerceIn(0, 220)
                     isLive = true
                     lastFrameMs = System.currentTimeMillis()
                 }
-                Thread.sleep(200L)
+                Thread.sleep(120L)
 
-                when (cycle % 4) {
+                when (cycle % 3) {
                     0 -> {
-                        lastCmd = "0111"
-                        val tpsResp = sendCmdWaitPrompt(output, input, "0111", 1800L)
+                        lastCmd = "01111"
+                        val tpsResp = sendCmdWaitPrompt(output, input, "01111", 1500L)
                         parsePidBytes(tpsResp, "11", 1)?.let { b ->
                             liveTpsPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
                         }
                     }
                     1 -> {
-                        lastCmd = "0105"
-                        val tempResp = sendCmdWaitPrompt(output, input, "0105", 1800L)
+                        lastCmd = "01051"
+                        val tempResp = sendCmdWaitPrompt(output, input, "01051", 1500L)
                         parsePidBytes(tempResp, "05", 1)?.let { b ->
                             liveTempC = (b[0] - 40).coerceIn(-20, 160)
                         }
                     }
                     2 -> {
-                        lastCmd = "ATRV"
-                        val atr = sendCmdWaitPrompt(output, input, "ATRV", 1400L)
-                        val v = voltRegex.find(atr)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
-                        if (v in 8.0f..17.5f) {
-                            liveVoltage = v
-                            ThermalAlertManager.checkVoltage(context, v, liveRpm)
-                        }
-                    }
-                    3 -> {
                         if (pollExtraPids) {
-                            lastCmd = "0104"
-                            val loadResp = sendCmdWaitPrompt(output, input, "0104", 1800L)
+                            lastCmd = "01041"
+                            val loadResp = sendCmdWaitPrompt(output, input, "01041", 1500L)
                             parsePidBytes(loadResp, "04", 1)?.let { b ->
                                 liveLoadPct = ((b[0] * 100f) / 255f).roundToInt().coerceIn(0, 100)
                             }
@@ -375,7 +383,7 @@ object Obd2Manager {
                     rateSamples = 0
                     rateWindowStart = now
                 }
-                Thread.sleep(150L)
+                Thread.sleep(120L)
             }
         } catch (e: Exception) {
             val reason = lastCmd + ": " + (e.message ?: e.javaClass.simpleName)
@@ -396,21 +404,31 @@ object Obd2Manager {
     }
 
     private fun sendCmdWaitPrompt(output: OutputStream, input: InputStream, cmd: String, maxWaitMs: Long): String {
+        val drainBuf = ByteArray(128)
         while (input.available() > 0) {
-            if (input.read() == -1) throw IOException("EOF before TX")
+            if (input.read(drainBuf) == -1) throw IOException("EOF before TX")
         }
         output.write((cmd + "\r").toByteArray(Charsets.US_ASCII))
         output.flush()
 
         val sb = StringBuilder(64)
+        val readBuf = ByteArray(64)
         val deadline = System.currentTimeMillis() + maxWaitMs
         while (System.currentTimeMillis() < deadline && running.get()) {
-            if (input.available() > 0) {
-                val ch = input.read()
-                if (ch == -1) throw IOException("ELM327 closed SPP")
-                val c = ch.toChar()
-                if (c == '>') break
-                sb.append(c)
+            val avail = input.available()
+            if (avail > 0) {
+                val n = input.read(readBuf, 0, minOf(avail, readBuf.size))
+                if (n == -1) throw IOException("ELM327 closed SPP")
+                var sawPrompt = false
+                for (i in 0 until n) {
+                    val c = readBuf[i].toInt().toChar()
+                    if (c == '>') {
+                        sawPrompt = true
+                        break
+                    }
+                    sb.append(c)
+                }
+                if (sawPrompt) break
             } else {
                 Thread.sleep(10L)
             }
