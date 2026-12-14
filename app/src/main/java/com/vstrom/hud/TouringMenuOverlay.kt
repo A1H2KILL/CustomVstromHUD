@@ -39,7 +39,7 @@ class TouringMenuOverlay(
             if (visibility != View.VISIBLE || activeTab != 1) return
             obdLiveTextView?.text = buildObdLiveMetricsString()
             obdDtcTextView?.text = Obd2Manager.dtcScanStatus
-            handler.postDelayed(this, 500L)
+            handler.postDelayed(this, 400L)
         }
     }
 
@@ -196,9 +196,10 @@ class TouringMenuOverlay(
                 Toast.makeText(activity, "Ride saved & counter reset", Toast.LENGTH_SHORT).show()
                 renderActiveTab()
             })
-            row.addView(makeActionChip("RESET LEAN", 0xFF38BDF8.toInt()) {
+            row.addView(makeActionChip("RESET PEAKS", 0xFF38BDF8.toInt()) {
                 cockpitView.resetPeakLean()
-                Toast.makeText(activity, "Peak lean cleared", Toast.LENGTH_SHORT).show()
+                Obd2Manager.resetPeakVoltage()
+                Toast.makeText(activity, "Peak lean, RPM & voltage cleared", Toast.LENGTH_SHORT).show()
             })
             row.addView(makeToggleChip("DEMO", cockpitView.demoMode) {
                 cockpitView.demoMode = !cockpitView.demoMode
@@ -230,22 +231,27 @@ class TouringMenuOverlay(
     }
 
     private fun buildObdLiveMetricsString(): String {
+        val frTag = if (Obd2Manager.activeSingleFrame) "1-FR TURBO" else "STD"
         val stateLabel = when (val s = Obd2Manager.state.value) {
-            is Obd2State.Connected -> "CONNECTED (" + s.name + ")  •  " + String.format(Locale.US, "%.1f Hz", Obd2Manager.pollHz)
+            is Obd2State.Connected -> "LIVE (" + s.name + ")  •  " + String.format(Locale.US, "%.1f Hz", Obd2Manager.pollHz) + " [" + frTag + "]"
             is Obd2State.Connecting -> "CONNECTING (" + s.name + ")..."
             is Obd2State.Error -> "ERROR: " + s.message
             else -> "DISCONNECTED"
         }
-        val vStr = if (Obd2Manager.liveVoltage > 5f) String.format(Locale.US, "%.1fV", Obd2Manager.liveVoltage) else "--"
+        val vStr = if (Obd2Manager.liveVoltage > 5f) String.format(Locale.US, "%.1fV (Pk %.1fV)", Obd2Manager.liveVoltage, Obd2Manager.peakVoltage) else "--"
         val tempStr = if (Obd2Manager.liveTempC > 0) Obd2Manager.liveTempC.toString() + "°C" else "--"
         val iatStr = if (Obd2Manager.liveIatC > -50) Obd2Manager.liveIatC.toString() + "°C" else "--"
+        val mapStr = if (Obd2Manager.liveMapKpa > 0) Obd2Manager.liveMapKpa.toString() + " kPa" else "--"
+        val o2Str = if (!Obd2Manager.liveO2Volts.isNaN()) String.format(Locale.US, "%.2fV", Obd2Manager.liveO2Volts) else "--"
         val ignStr = if (!Obd2Manager.liveTimingDeg.isNaN()) String.format(Locale.US, "%.1f°", Obd2Manager.liveTimingDeg) else "--"
         val stftStr = if (!Obd2Manager.liveStftPct.isNaN()) String.format(Locale.US, "%+.1f%%", Obd2Manager.liveStftPct) else "--"
+        val ltftStr = if (!Obd2Manager.liveLtftPct.isNaN()) String.format(Locale.US, "%+.1f%%", Obd2Manager.liveLtftPct) else "--"
 
         return "Status: $stateLabel\n" +
-            "RPM: ${Obd2Manager.liveRpm}   |   ECU Speed: ${Obd2Manager.liveSpeedKmh} km/h   |   TPS: ${Obd2Manager.liveTpsPct}%\n" +
-            "Load: ${Obd2Manager.liveLoadPct}%   |   Volts: $vStr   |   ECU Temp: $tempStr   |   IAT: $iatStr\n" +
-            "Timing: $ignStr | STFT: $stftStr | Last Drop: " + Obd2Manager.lastDropReason + "\n" +
+            "RPM: ${Obd2Manager.liveRpm}  |  ECU Speed: ${Obd2Manager.liveSpeedKmh} km/h  |  TPS: ${Obd2Manager.liveTpsPct}%  |  Load: ${Obd2Manager.liveLoadPct}%\n" +
+            "Volts: $vStr  |  Oil/ECU: $tempStr  |  IAT: $iatStr  |  MAP: $mapStr\n" +
+            "Timing: $ignStr  |  O2: $o2Str  |  STFT: $stftStr  |  LTFT: $ltftStr\n" +
+            "Last Drop: " + Obd2Manager.lastDropReason + "\n" +
             "Trace: " + Obd2Manager.getTraceText()
     }
 
@@ -273,21 +279,33 @@ class TouringMenuOverlay(
                 Obd2Manager.disconnect()
             })
             row1.addView(makeActionChip(Obd2Manager.socketModeLabel(), 0xFF00E5FF.toInt()) {
-                Obd2Manager.cycleSocketMode()
+                Obd2Manager.cycleSocketMode(activity)
                 renderActiveTab()
             })
 
             val row2 = makeScrollButtonRow(card)
-            row2.addView(makeToggleChip("CLONE SAFE", Obd2Manager.cloneSafeMode) {
-                Obd2Manager.cloneSafeMode = !Obd2Manager.cloneSafeMode
+            row2.addView(makeToggleChip("FAST 1-FR", TouringSettings.obdFastSingleFrame) {
+                TouringSettings.setObdFastSingleFrame(activity, !TouringSettings.obdFastSingleFrame)
                 renderActiveTab()
             })
-            row2.addView(makeToggleChip("VOLTS (ATRV)", Obd2Manager.pollVoltageAtrv) {
-                Obd2Manager.pollVoltageAtrv = !Obd2Manager.pollVoltageAtrv
+            row2.addView(makeToggleChip("CLONE SAFE", TouringSettings.obdCloneSafeMode) {
+                TouringSettings.setObdCloneSafeMode(activity, !TouringSettings.obdCloneSafeMode)
                 renderActiveTab()
             })
-            row2.addView(makeToggleChip("EXTRA PIDs", Obd2Manager.pollExtraPids) {
-                Obd2Manager.pollExtraPids = !Obd2Manager.pollExtraPids
+            row2.addView(makeToggleChip("VOLTS (ATRV)", TouringSettings.obdPollVoltageAtrv) {
+                TouringSettings.setObdPollVoltageAtrv(activity, !TouringSettings.obdPollVoltageAtrv)
+                renderActiveTab()
+            })
+            val vCalLabel = String.format(Locale.US, "V-CAL %+.1fV", TouringSettings.obdVoltageOffsetV)
+            row2.addView(makeActionChip(vCalLabel, 0xFFF59E0B.toInt()) {
+                val steps = floatArrayOf(-0.2f, 0.0f, 0.1f, 0.2f, 0.3f, 0.4f)
+                val curIdx = steps.indexOfFirst { kotlin.math.abs(it - TouringSettings.obdVoltageOffsetV) < 0.05f }
+                val nextVal = steps[(curIdx + 1) % steps.size]
+                TouringSettings.setObdVoltageOffsetV(activity, nextVal)
+                renderActiveTab()
+            })
+            row2.addView(makeToggleChip("EXTRA PIDs", TouringSettings.obdPollExtraPids) {
+                TouringSettings.setObdPollExtraPids(activity, !TouringSettings.obdPollExtraPids)
                 renderActiveTab()
             })
             row2.addView(makeToggleChip("AUTO-CONNECT", TouringSettings.obdAutoConnect) {
@@ -315,7 +333,7 @@ class TouringMenuOverlay(
             })
         }
 
-        handler.postDelayed(obdLiveRefresh, 500L)
+        handler.postDelayed(obdLiveRefresh, 400L)
     }
 
     private fun showObdPickerDialog() {
@@ -491,7 +509,7 @@ class TouringMenuOverlay(
 
         addSectionCard(
             "OIL TEMPERATURE THRESHOLDS  (Warm: " + TouringSettings.warmTempC + "°C  |  Hot: " + TouringSettings.hotTempC + "°C)",
-            "Controls gauge warning color & voice alert trigger temperatures."
+            "Controls gauge warning color, crimson screen-edge pulse, and voice alerts."
         ) { card ->
             val row1 = makeScrollButtonRow(card)
             for (w in intArrayOf(105, 110, 112, 115)) {
@@ -510,8 +528,8 @@ class TouringMenuOverlay(
         }
 
         addSectionCard(
-            "SHIFT LIGHT & LEAN ANGLE CALIBRATION",
-            "Shift Flash: " + TouringSettings.shiftRpm.toInt() + " RPM  •  Lean Mount Offset: " +
+            "SHIFT LIGHT, PEAK RPM HOLD & IMU CALIBRATION",
+            "Shift Flash: " + TouringSettings.shiftRpm.toInt() + " RPM  •  Lean Offset: " +
                 String.format(Locale.US, "%.1f°", TouringSettings.leanZeroOffsetDeg)
         ) { card ->
             val row = makeScrollButtonRow(card)
@@ -521,9 +539,13 @@ class TouringMenuOverlay(
                     renderActiveTab()
                 })
             }
-            row.addView(makeActionChip("ZERO LEAN NOW", 0xFF10B981.toInt()) {
+            row.addView(makeToggleChip("PEAK RPM HOLD", TouringSettings.peakRpmHoldEnabled) {
+                TouringSettings.setPeakRpmHoldEnabled(activity, !TouringSettings.peakRpmHoldEnabled)
+                renderActiveTab()
+            })
+            row.addView(makeActionChip("ZERO LEAN & G", 0xFF10B981.toInt()) {
                 val off = cockpitView.calibrateLeanZero(activity)
-                Toast.makeText(activity, String.format(Locale.US, "Lean zeroed (offset %.1f°)", off), Toast.LENGTH_SHORT).show()
+                Toast.makeText(activity, String.format(Locale.US, "Lean & G-sensor zeroed (offset %.1f°)", off), Toast.LENGTH_SHORT).show()
                 renderActiveTab()
             })
         }
@@ -532,7 +554,7 @@ class TouringMenuOverlay(
     private fun buildSystemTab() {
         addSectionCard(
             "POWER & PERFORMANCE PROFILE  (Active: " + TouringSettings.powerProfileLabel() + ")",
-            "ULTRA ECO: 12/2 FPS, GPS OFF  |  BALANCED: 20/4 FPS, 2.5s GPS  |  PERF: 30/5 FPS, 1s GPS"
+            "ULTRA ECO: 20/2 FPS, GPS OFF  |  BALANCED: 40/4 FPS, 2.5s GPS  |  PERF: 60/5 FPS, 1s GPS"
         ) { card ->
             val row = makeScrollButtonRow(card)
             row.addView(makeToggleChip("ULTRA ECO", TouringSettings.powerProfile == TouringSettings.POWER_ULTRA_ECO) {

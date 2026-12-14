@@ -912,7 +912,7 @@ object SuzukiBlePoller {
         val name = try { gatt.device.name ?: "SBM010025770" } catch (_: Exception) { "SBM010025770" }
         if (!packetsVerified) {
             packetsVerified = true
-            logBle("RX ?7 #1")
+            logBle("RX ?7 #1"); appContext?.let { ctx -> mainHandler.postDelayed({ Obd2Manager.autoConnectIfEnabled(ctx) }, 1200L) }
         }
         _state.value = ClusterBleState.Connected(name + " #" + rxPacketCount)
         parseBikeDataFrame(packet)

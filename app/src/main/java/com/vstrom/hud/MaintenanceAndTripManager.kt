@@ -29,6 +29,9 @@ data class TrackPoint(
     val tpsPct: Int,
     val tempC: Int,
     val volts: Float,
+    val mapKpa: Int,
+    val iatC: Int,
+    val stftPct: Float,
     val leanDeg: Float
 )
 
@@ -59,9 +62,11 @@ object MaintenanceAndTripManager {
     @Volatile var sessionPeakLeftLean: Float = 0f
     @Volatile var sessionPeakRightLean: Float = 0f
     @Volatile var sessionPeakTempC: Int = 0
+    @Volatile var sessionPeakVoltage: Float = 0f
+    @Volatile var sessionPeakAccelG: Float = 0f
+    @Volatile var sessionPeakBrakeG: Float = 0f
     @Volatile var lastKnownOdoKm: Int = 0
 
-    // Performance timers (0-60, 0-100, and 40-100 roll-on)
     @Volatile var launchState: String = "IDLE"
     @Volatile var last0to60Sec: Float = 0f
     @Volatile var last0to100Sec: Float = 0f
@@ -187,14 +192,23 @@ object MaintenanceAndTripManager {
         }
     }
 
+    fun onVoltageSample(volts: Float) {
+        if (volts > sessionPeakVoltage) sessionPeakVoltage = volts
+    }
+
+    fun onGForceSample(lonG: Float) {
+        if (!sessionActive) return
+        if (lonG > sessionPeakAccelG) sessionPeakAccelG = lonG.coerceAtMost(2.5f)
+        if (-lonG > sessionPeakBrakeG) sessionPeakBrakeG = (-lonG).coerceAtMost(2.5f)
+    }
+
     fun onSpeedSample(context: Context?, speedKmh: Float, rpm: Int = 0) {
         val now = System.currentTimeMillis()
-        if (sessionActive && rpm > sessionMaxRpm) sessionMaxRpm = rpm
+        if (rpm > sessionMaxRpm) sessionMaxRpm = rpm
         if (sessionActive && speedKmh.roundToInt() > sessionMaxSpeedKmh) {
             sessionMaxSpeedKmh = speedKmh.roundToInt()
         }
 
-        // 40-100 km/h highway overtaking pull timer
         if (prevSpeedSample < 40f && speedKmh >= 40f) {
             rollStartMs = now
             rollActive = true
@@ -214,7 +228,6 @@ object MaintenanceAndTripManager {
         }
         prevSpeedSample = speedKmh
 
-        // 0-60 & 0-100 km/h standing launch timer
         if (speedKmh < 1.5f) {
             if (stoppedSinceMs == 0L) stoppedSinceMs = now
             if ((now - stoppedSinceMs) >= 1200L && launchState != "ARMED") {
@@ -263,7 +276,7 @@ object MaintenanceAndTripManager {
         val effectiveTemp = if (Obd2Manager.isLive && Obd2Manager.liveTempC > 0) Obd2Manager.liveTempC else tempC
         if (effectiveTemp > 0) {
             currentTempC = effectiveTemp
-            if (sessionActive && effectiveTemp > sessionPeakTempC) {
+            if (effectiveTemp > sessionPeakTempC) {
                 sessionPeakTempC = effectiveTemp
             }
         }
@@ -323,13 +336,16 @@ object MaintenanceAndTripManager {
                     sessionDistanceKm += stepKm
                 }
             }
-            if ((now - lastPointSavedMs) >= 2500L && trackPoints.size < 12000) {
+            if ((now - lastPointSavedMs) >= 2000L && trackPoints.size < 12000) {
                 val rpmNow = if (Obd2Manager.isLive) Obd2Manager.liveRpm else 0
                 val tpsNow = if (Obd2Manager.isLive) Obd2Manager.liveTpsPct else 0
                 val vNow = if (Obd2Manager.isLive) Obd2Manager.liveVoltage else 0f
                 val tempNow = if (Obd2Manager.isLive && Obd2Manager.liveTempC > 0) Obd2Manager.liveTempC else currentTempC
+                val mapNow = if (Obd2Manager.isLive) Obd2Manager.liveMapKpa else 0
+                val iatNow = if (Obd2Manager.isLive && Obd2Manager.liveIatC > -50) Obd2Manager.liveIatC else 0
+                val stftNow = if (Obd2Manager.isLive && !Obd2Manager.liveStftPct.isNaN()) Obd2Manager.liveStftPct else 0f
                 synchronized(trackPoints) {
-                    trackPoints.add(TrackPoint(now, lat, lon, speedKmh, rpmNow, tpsNow, tempNow, vNow, currentLeanDeg))
+                    trackPoints.add(TrackPoint(now, lat, lon, speedKmh, rpmNow, tpsNow, tempNow, vNow, mapNow, iatNow, stftNow, currentLeanDeg))
                 }
                 lastPointSavedMs = now
             }
@@ -349,9 +365,10 @@ object MaintenanceAndTripManager {
         val mins = (sessionMovingMs / 60_000L).toInt()
         val tempStr = if (sessionPeakTempC > 0) sessionPeakTempC.toString() + "°C" else "--"
         val rpmStr = if (sessionMaxRpm > 0) "  •  Peak " + sessionMaxRpm + " RPM" else ""
+        val voltStr = if (sessionPeakVoltage > 5f) String.format(Locale.US, "  •  Peak %.1fV", sessionPeakVoltage) else ""
         return String.format(
             Locale.US,
-            "%.1f km  •  %d min  •  Avg %d / Max %d km/h%s\nPeak Lean L%d° / R%d°  •  Peak Oil %s",
+            "%.1f km  •  %d min  •  Avg %d / Max %d km/h%s\nLean L%d°/R%d°  •  G +%.2f/-%.2f  •  Oil %s%s",
             sessionDistanceKm,
             mins,
             getAvgSpeedKmh(),
@@ -359,7 +376,10 @@ object MaintenanceAndTripManager {
             rpmStr,
             sessionPeakLeftLean.roundToInt(),
             sessionPeakRightLean.roundToInt(),
-            tempStr
+            sessionPeakAccelG,
+            sessionPeakBrakeG,
+            tempStr,
+            voltStr
         )
     }
 
@@ -375,6 +395,10 @@ object MaintenanceAndTripManager {
         sessionPeakLeftLean = 0f
         sessionPeakRightLean = 0f
         sessionPeakTempC = 0
+        sessionPeakVoltage = 0f
+        sessionPeakAccelG = 0f
+        sessionPeakBrakeG = 0f
+        Obd2Manager.resetPeakVoltage()
         lastTickMs = 0L
         lastMotionMs = 0L
         synchronized(trackPoints) { trackPoints.clear() }
@@ -425,7 +449,7 @@ object MaintenanceAndTripManager {
         val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
 
         val csv = StringBuilder()
-        csv.append("timestamp_ms,lat,lon,speed_kmh,rpm,tps_pct,oil_temp_c,volts,lean_deg\n")
+        csv.append("timestamp_ms,lat,lon,speed_kmh,rpm,tps_pct,oil_temp_c,volts,map_kpa,iat_c,stft_pct,lean_deg\n")
         for (pt in pts) {
             csv.append(pt.timeMs).append(",")
                 .append(pt.lat).append(",")
@@ -435,6 +459,9 @@ object MaintenanceAndTripManager {
                 .append(pt.tpsPct).append(",")
                 .append(pt.tempC).append(",")
                 .append(String.format(Locale.US, "%.1f", pt.volts)).append(",")
+                .append(pt.mapKpa).append(",")
+                .append(pt.iatC).append(",")
+                .append(String.format(Locale.US, "%.1f", pt.stftPct)).append(",")
                 .append(String.format(Locale.US, "%.1f", pt.leanDeg)).append("\n")
         }
         if (pts.isEmpty()) {

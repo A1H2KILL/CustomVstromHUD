@@ -5,7 +5,7 @@ import android.content.SharedPreferences
 
 object TouringSettings {
 
-    private const val PREFS_NAME = "vstrom_touring_settings_v2"
+    private const val PREFS_NAME = "vstrom_touring_settings_v3"
 
     const val POWER_ULTRA_ECO = 0
     const val POWER_BALANCED = 1
@@ -24,15 +24,23 @@ object TouringSettings {
     @Volatile var hotTempC: Int = 120
     @Volatile var warmUpAlertEnabled: Boolean = true
     @Volatile var shiftRpm: Float = 9500f
+    @Volatile var peakRpmHoldEnabled: Boolean = true
     @Volatile var leanZeroOffsetDeg: Float = 0f
+    @Volatile var gZeroLon: Float = 0f
     @Volatile var audioAlertsEnabled: Boolean = true
     @Volatile var gpsEnabled: Boolean = true
     @Volatile var mapsNavForwardEnabled: Boolean = true
 
-    // OBD2 ELM327 settings
-    @Volatile var obdAutoConnect: Boolean = false
+    // Persisted OBD2 ELM327 settings (never reset on relaunch)
+    @Volatile var obdAutoConnect: Boolean = true
     @Volatile var obdMacAddress: String = ""
     @Volatile var obdDeviceName: String = ""
+    @Volatile var obdSocketMode: Int = 3 // SOCK_SEC_UUID
+    @Volatile var obdCloneSafeMode: Boolean = false
+    @Volatile var obdFastSingleFrame: Boolean = true
+    @Volatile var obdPollVoltageAtrv: Boolean = true
+    @Volatile var obdPollExtraPids: Boolean = true
+    @Volatile var obdVoltageOffsetV: Float = 0.2f
     @Volatile var voltageAlertsEnabled: Boolean = true
 
     private fun prefs(context: Context): SharedPreferences =
@@ -41,25 +49,37 @@ object TouringSettings {
     fun load(context: Context) {
         if (loaded) return
         val p = prefs(context)
-        powerProfile = p.getInt("power_profile", POWER_BALANCED).coerceIn(0, 2)
-        usbSleepEnabled = p.getBoolean("usb_sleep_enabled", true)
-        usbSleepDelaySec = p.getInt("usb_sleep_delay", 8).coerceIn(5, 30)
-        brightnessMode = p.getInt("brightness_mode", 0).coerceIn(0, 2)
+        // Carry over saved OBD MAC/Name from v2 prefs if v3 doesn't have one yet
+        val v2 = context.applicationContext.getSharedPreferences("vstrom_touring_settings_v2", Context.MODE_PRIVATE)
+
+        powerProfile = p.getInt("power_profile", v2.getInt("power_profile", POWER_BALANCED)).coerceIn(0, 2)
+        usbSleepEnabled = p.getBoolean("usb_sleep_enabled", v2.getBoolean("usb_sleep_enabled", true))
+        usbSleepDelaySec = p.getInt("usb_sleep_delay", v2.getInt("usb_sleep_delay", 8)).coerceIn(5, 30)
+        brightnessMode = p.getInt("brightness_mode", v2.getInt("brightness_mode", 0)).coerceIn(0, 2)
         burnInShiftEnabled = p.getBoolean("burn_in_shift", true)
-        riderName = p.getString("rider_name", "Abhinav")?.trim()?.ifEmpty { "Abhinav" } ?: "Abhinav"
+        riderName = p.getString("rider_name", v2.getString("rider_name", "Abhinav"))?.trim()?.ifEmpty { "Abhinav" } ?: "Abhinav"
         clusterSpeedAlertKmh = p.getInt("cluster_speed_alert", 0)
         mileageKmPerL = p.getInt("mileage_kmpl", 35).coerceIn(20, 50)
         warmTempC = p.getInt("warm_temp_c", 112).coerceIn(95, 118)
         hotTempC = p.getInt("hot_temp_c", 120).coerceIn(115, 130)
         warmUpAlertEnabled = p.getBoolean("warmup_alert", true)
         shiftRpm = p.getFloat("shift_rpm", 9500f).coerceIn(8000f, 10500f)
-        leanZeroOffsetDeg = p.getFloat("lean_zero_deg", 0f).coerceIn(-30f, 30f)
+        peakRpmHoldEnabled = p.getBoolean("peak_rpm_hold", true)
+        leanZeroOffsetDeg = p.getFloat("lean_zero_deg", v2.getFloat("lean_zero_deg", 0f)).coerceIn(-30f, 30f)
+        gZeroLon = p.getFloat("g_zero_lon", 0f).coerceIn(-1.5f, 1.5f)
         audioAlertsEnabled = p.getBoolean("audio_alerts", true)
         gpsEnabled = p.getBoolean("gps_enabled", true)
         mapsNavForwardEnabled = p.getBoolean("maps_nav_forward", true)
-        obdAutoConnect = p.getBoolean("obd_auto_connect_v3", false)
-        obdMacAddress = p.getString("obd_mac", "") ?: ""
-        obdDeviceName = p.getString("obd_name", "") ?: ""
+
+        obdAutoConnect = p.getBoolean("obd_auto_connect", true)
+        obdMacAddress = p.getString("obd_mac", v2.getString("obd_mac", "")) ?: ""
+        obdDeviceName = p.getString("obd_name", v2.getString("obd_name", "")) ?: ""
+        obdSocketMode = p.getInt("obd_socket_mode", 3).coerceIn(0, 3)
+        obdCloneSafeMode = p.getBoolean("obd_clone_safe", false)
+        obdFastSingleFrame = p.getBoolean("obd_fast_1fr", true)
+        obdPollVoltageAtrv = p.getBoolean("obd_poll_volts", true)
+        obdPollExtraPids = p.getBoolean("obd_poll_extra", true)
+        obdVoltageOffsetV = p.getFloat("obd_volt_offset", 0.2f).coerceIn(-0.6f, 0.6f)
         voltageAlertsEnabled = p.getBoolean("voltage_alerts", true)
         loaded = true
     }
@@ -139,9 +159,18 @@ object TouringSettings {
         prefs(context).edit().putFloat("shift_rpm", shiftRpm).apply()
     }
 
-    fun setLeanZeroOffset(context: Context, deg: Float) {
-        leanZeroOffsetDeg = deg.coerceIn(-30f, 30f)
-        prefs(context).edit().putFloat("lean_zero_deg", leanZeroOffsetDeg).apply()
+    fun setPeakRpmHoldEnabled(context: Context, enabled: Boolean) {
+        peakRpmHoldEnabled = enabled
+        prefs(context).edit().putBoolean("peak_rpm_hold", enabled).apply()
+    }
+
+    fun setLeanAndGZero(context: Context, leanDeg: Float, lonG: Float) {
+        leanZeroOffsetDeg = leanDeg.coerceIn(-30f, 30f)
+        gZeroLon = lonG.coerceIn(-1.5f, 1.5f)
+        prefs(context).edit()
+            .putFloat("lean_zero_deg", leanZeroOffsetDeg)
+            .putFloat("g_zero_lon", gZeroLon)
+            .apply()
     }
 
     fun setAudioAlertsEnabled(context: Context, enabled: Boolean) {
@@ -161,7 +190,7 @@ object TouringSettings {
 
     fun setObdAutoConnect(context: Context, enabled: Boolean) {
         obdAutoConnect = enabled
-        prefs(context).edit().putBoolean("obd_auto_connect_v3", enabled).apply()
+        prefs(context).edit().putBoolean("obd_auto_connect", enabled).apply()
     }
 
     fun setObdDevice(context: Context, mac: String, name: String) {
@@ -171,6 +200,36 @@ object TouringSettings {
             .putString("obd_mac", mac)
             .putString("obd_name", name)
             .apply()
+    }
+
+    fun setObdSocketMode(context: Context, mode: Int) {
+        obdSocketMode = mode.coerceIn(0, 3)
+        prefs(context).edit().putInt("obd_socket_mode", obdSocketMode).apply()
+    }
+
+    fun setObdCloneSafeMode(context: Context, enabled: Boolean) {
+        obdCloneSafeMode = enabled
+        prefs(context).edit().putBoolean("obd_clone_safe", enabled).apply()
+    }
+
+    fun setObdFastSingleFrame(context: Context, enabled: Boolean) {
+        obdFastSingleFrame = enabled
+        prefs(context).edit().putBoolean("obd_fast_1fr", enabled).apply()
+    }
+
+    fun setObdPollVoltageAtrv(context: Context, enabled: Boolean) {
+        obdPollVoltageAtrv = enabled
+        prefs(context).edit().putBoolean("obd_poll_volts", enabled).apply()
+    }
+
+    fun setObdPollExtraPids(context: Context, enabled: Boolean) {
+        obdPollExtraPids = enabled
+        prefs(context).edit().putBoolean("obd_poll_extra", enabled).apply()
+    }
+
+    fun setObdVoltageOffsetV(context: Context, offsetV: Float) {
+        obdVoltageOffsetV = offsetV.coerceIn(-0.6f, 0.6f)
+        prefs(context).edit().putFloat("obd_volt_offset", obdVoltageOffsetV).apply()
     }
 
     fun setVoltageAlertsEnabled(context: Context, enabled: Boolean) {
