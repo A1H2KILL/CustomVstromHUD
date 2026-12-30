@@ -604,6 +604,13 @@ class TouringMenuOverlay(
                     renderActiveTab()
                 })
             }
+            val rotNames = arrayOf("ROTATE: AUTO", "ROTATE: LAND", "ROTATE: REV-L", "ROTATE: PORT")
+            row2.addView(makeActionChip(rotNames[TouringSettings.rotationMode % 4], 0xFF00E5FF.toInt()) {
+                val next = (TouringSettings.rotationMode + 1) % 4
+                TouringSettings.setRotationMode(activity, next)
+                (activity as? MainActivity)?.applyRotationMode(next)
+                renderActiveTab()
+            })
             row2.addView(makeToggleChip("OLED SHIFT", TouringSettings.burnInShiftEnabled) {
                 TouringSettings.setBurnInShiftEnabled(activity, !TouringSettings.burnInShiftEnabled)
                 renderActiveTab()

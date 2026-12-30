@@ -16,6 +16,7 @@ object TouringSettings {
     @Volatile var usbSleepEnabled: Boolean = true
     @Volatile var usbSleepDelaySec: Int = 8
     @Volatile var brightnessMode: Int = 0
+    @Volatile var rotationMode: Int = 0 // 0=AUTO, 1=LAND, 2=REV-LAND, 3=PORT
     @Volatile var burnInShiftEnabled: Boolean = true
     @Volatile var riderName: String = "Abhinav"
     @Volatile var clusterSpeedAlertKmh: Int = 0
@@ -56,6 +57,7 @@ object TouringSettings {
         usbSleepEnabled = p.getBoolean("usb_sleep_enabled", v2.getBoolean("usb_sleep_enabled", true))
         usbSleepDelaySec = p.getInt("usb_sleep_delay", v2.getInt("usb_sleep_delay", 8)).coerceIn(5, 30)
         brightnessMode = p.getInt("brightness_mode", v2.getInt("brightness_mode", 0)).coerceIn(0, 2)
+        rotationMode = p.getInt("rotation_mode", 0).coerceIn(0, 3)
         burnInShiftEnabled = p.getBoolean("burn_in_shift", true)
         riderName = p.getString("rider_name", v2.getString("rider_name", "Abhinav"))?.trim()?.ifEmpty { "Abhinav" } ?: "Abhinav"
         clusterSpeedAlertKmh = p.getInt("cluster_speed_alert", 0)
@@ -107,6 +109,11 @@ object TouringSettings {
     fun setUsbSleepDelaySec(context: Context, sec: Int) {
         usbSleepDelaySec = sec.coerceIn(5, 30)
         prefs(context).edit().putInt("usb_sleep_delay", usbSleepDelaySec).apply()
+    }
+
+    fun setRotationMode(context: Context, mode: Int) {
+        rotationMode = mode % 4
+        prefs(context).edit().putInt("rotation_mode", rotationMode).apply()
     }
 
     fun setBrightnessMode(context: Context, mode: Int) {
